@@ -5,7 +5,7 @@
   // ==========================================
   // 0. 공용 헬퍼
   // ==========================================
-  const MAX_SUB_TEXT_LEN = 3000000; // 자막이 아닌 거대한 응답은 무시
+  const MAX_SUB_TEXT_LEN = 3000000;
   const MAX_SUB_BYTES = 1500000;
 
   const sameLang = (a, b) =>
@@ -37,23 +37,72 @@
   // ==========================================
   // 1. 네트워크 자막 인터셉터 & 타임스탬프 정규화
   // ==========================================
-  const capturedSubtitles = {};
+  const capturedSubtitlesByVideo = {};
 
-  // 맞닿거나 겹치는 자막이 동시에 보이지 않도록 최소 간격(0.02초) 확보
+  function getSubtitleBucket(vid = getVideoIdFromPath() || '__global__') {
+    if (!capturedSubtitlesByVideo[vid]) {
+      capturedSubtitlesByVideo[vid] = {};
+    }
+    return capturedSubtitlesByVideo[vid];
+  }
+
+  function pruneOldBuckets(keepVid) {
+    Object.keys(capturedSubtitlesByVideo).forEach((k) => {
+      if (k !== keepVid) delete capturedSubtitlesByVideo[k];
+    });
+  }
+
+  // 동시 시작 자막은 화면 세로 위치(y) 기준으로 위→아래 정렬 후 병합
   function normalizeCues(cues) {
     if (cues.length <= 1) return cues;
-    cues.sort((a, b) => a.start - b.start);
+    cues.sort(
+      (a, b) =>
+        a.start - b.start ||
+        (a.y ?? 999) - (b.y ?? 999) ||
+        (a.order ?? 0) - (b.order ?? 0)
+    );
 
-    const normalized = [];
-    for (let i = 0; i < cues.length; i++) {
-      const curr = { ...cues[i] };
-      const next = cues[i + 1];
-      if (next && curr.end >= next.start - 0.02) {
+    const groups = [];
+    for (const cue of cues) {
+      const lastGroup = groups[groups.length - 1];
+      if (lastGroup && Math.abs(cue.start - lastGroup[0].start) < 0.05) {
+        lastGroup.push(cue);
+      } else {
+        groups.push([cue]);
+      }
+    }
+
+    const merged = groups.map((group) => {
+      if (group.length === 1) {
+        const { start, end, text } = group[0];
+        return { start, end, text };
+      }
+
+      group.sort(
+        (a, b) =>
+          (a.y ?? 999) - (b.y ?? 999) ||
+          (a.order ?? 0) - (b.order ?? 0)
+      );
+
+      const texts = [];
+      let minStart = group[0].start;
+      let maxEnd = group[0].end;
+      for (const item of group) {
+        if (!texts.includes(item.text)) texts.push(item.text);
+        if (item.start < minStart) minStart = item.start;
+        if (item.end > maxEnd) maxEnd = item.end;
+      }
+      return { start: minStart, end: maxEnd, text: texts.join('\n') };
+    });
+
+    for (let i = 0; i < merged.length - 1; i++) {
+      const curr = merged[i];
+      const next = merged[i + 1];
+      if (curr.end >= next.start - 0.02) {
         curr.end = Math.max(curr.start + 0.05, next.start - 0.02);
       }
-      normalized.push(curr);
     }
-    return normalized;
+    return merged;
   }
 
   function parseTTML(xmlText) {
@@ -64,25 +113,73 @@
       const pNodes = doc.querySelectorAll('p');
       if (pNodes.length === 0) return [];
 
-      const parseTime = (val) => {
-        if (!val) return 0;
-        if (val.endsWith('t')) return parseInt(val.slice(0, -1), 10) / 10000000;
-        const parts = val.split(':');
-        if (parts.length === 3) {
-          return parseInt(parts[0]) * 3600 + parseInt(parts[1]) * 60 + parseFloat(parts[2]);
-        }
-        return parseFloat(val) || 0;
+      const ttEl = doc.querySelector('tt');
+      const tickRateAttr =
+        ttEl?.getAttribute('ttp:tickRate') || ttEl?.getAttribute('tickRate');
+      const tickRate = parseInt(tickRateAttr, 10) || 10000000;
+
+      // tts:origin="X% Y%"에서 세로 위치(Y) 추출
+      const parseOriginY = (originStr) => {
+        if (!originStr) return null;
+        const parts = originStr.trim().split(/\s+/);
+        const yVal = parseFloat(parts[1]);
+        return Number.isFinite(yVal) ? yVal : null;
       };
 
-      pNodes.forEach(p => {
-        const start = parseTime(p.getAttribute('begin'));
-        const end = parseTime(p.getAttribute('end'));
-        const clone = p.cloneNode(true);
-        clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-        const text = (clone.textContent || '').trim();
-        if (text && end > start) {
-          cues.push({ start, end, text });
+      const styleYMap = {};
+      doc.querySelectorAll('style').forEach((s) => {
+        const id = s.getAttribute('xml:id') || s.getAttribute('id');
+        const y = parseOriginY(s.getAttribute('tts:origin') || s.getAttribute('origin'));
+        if (id && y !== null) styleYMap[id] = y;
+      });
+
+      const regionYMap = {};
+      doc.querySelectorAll('region').forEach((r) => {
+        const id = r.getAttribute('xml:id') || r.getAttribute('id');
+        if (!id) return;
+        let y = parseOriginY(r.getAttribute('tts:origin') || r.getAttribute('origin'));
+        if (y === null) {
+          const styleRef = r.getAttribute('style');
+          if (styleRef && styleYMap[styleRef] !== undefined) y = styleYMap[styleRef];
         }
+        if (y !== null) regionYMap[id] = y;
+      });
+
+      const parseTime = (val) => {
+        if (!val) return NaN;
+        if (val.endsWith('t')) return parseInt(val.slice(0, -1), 10) / tickRate;
+        if (val.endsWith('ms')) return parseFloat(val.slice(0, -2)) / 1000;
+        if (val.endsWith('s')) return parseFloat(val.slice(0, -1));
+        const parts = val.split(':');
+        if (parts.length === 3) {
+          return (
+            parseInt(parts[0], 10) * 3600 +
+            parseInt(parts[1], 10) * 60 +
+            parseFloat(parts[2])
+          );
+        }
+        return parseFloat(val);
+      };
+
+      pNodes.forEach((p, idx) => {
+        const start = parseTime(p.getAttribute('begin'));
+        let end = parseTime(p.getAttribute('end'));
+        if (!Number.isFinite(end)) {
+          const dur = parseTime(p.getAttribute('dur'));
+          if (Number.isFinite(start) && Number.isFinite(dur)) end = start + dur;
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
+
+        let y = parseOriginY(p.getAttribute('tts:origin') || p.getAttribute('origin'));
+        if (y === null) {
+          const regionId = p.getAttribute('region');
+          if (regionId && regionYMap[regionId] !== undefined) y = regionYMap[regionId];
+        }
+
+        const clone = p.cloneNode(true);
+        clone.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+        const text = (clone.textContent || '').trim();
+        if (text) cues.push({ start, end, text, y, order: idx });
       });
     } catch (e) {}
     return normalizeCues(cues);
@@ -91,17 +188,30 @@
   function parseVTT(vttText) {
     const cues = [];
     const blocks = vttText.split(/\r?\n\r?\n/);
-    const timeRegex = /(\d{2}:)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{2}:)?(\d{2}):(\d{2})[.,](\d{3})/;
+    const timeRegex =
+      /(\d{2}:)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{2}:)?(\d{2}):(\d{2})[.,](\d{3})/;
 
     for (const block of blocks) {
       const lines = block.split(/\r?\n/);
-      const timeLineIdx = lines.findIndex(l => timeRegex.test(l));
+      const timeLineIdx = lines.findIndex((l) => timeRegex.test(l));
       if (timeLineIdx === -1) continue;
 
       const m = lines[timeLineIdx].match(timeRegex);
-      const start = (parseInt(m[1] || 0) * 3600) + (parseInt(m[2]) * 60) + parseInt(m[3]) + (parseInt(m[4]) / 1000);
-      const end = (parseInt(m[5] || 0) * 3600) + (parseInt(m[6]) * 60) + parseInt(m[7]) + (parseInt(m[8]) / 1000);
-      const text = lines.slice(timeLineIdx + 1).join('\n').replace(/<[^>]+>/g, '').trim();
+      const start =
+        parseInt(m[1] || 0, 10) * 3600 +
+        parseInt(m[2], 10) * 60 +
+        parseInt(m[3], 10) +
+        parseInt(m[4], 10) / 1000;
+      const end =
+        parseInt(m[5] || 0, 10) * 3600 +
+        parseInt(m[6], 10) * 60 +
+        parseInt(m[7], 10) +
+        parseInt(m[8], 10) / 1000;
+      const text = lines
+        .slice(timeLineIdx + 1)
+        .join('\n')
+        .replace(/<[^>]+>/g, '')
+        .trim();
 
       if (text && end > start) cues.push({ start, end, text });
     }
@@ -118,25 +228,26 @@
     }
 
     if (cues.length > 5) {
+      const vid = getVideoIdFromPath() || '__global__';
+      const bucket = getSubtitleBucket(vid);
       const langMatch = text.match(/xml:lang="([^"]+)"/i);
-      // 언어 정보가 없는 VTT는 현재 선택된 넷플릭스 트랙 언어로 키를 정한다
       const key = langMatch
         ? langMatch[1]
-        : (getCurrentTrackLang() || `track_${Object.keys(capturedSubtitles).length + 1}`);
-      capturedSubtitles[key] = cues;
-      window.dispatchEvent(new CustomEvent('ntp-sub-captured', { detail: { key, cues } }));
+        : getCurrentTrackLang() || `track_${Object.keys(bucket).length + 1}`;
+      bucket[key] = cues;
+      window.dispatchEvent(new CustomEvent('ntp-sub-captured', { detail: { vid, key, cues } }));
     }
   }
 
   const origOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function(method, url) {
+  XMLHttpRequest.prototype.open = function (method, url) {
     this._ntpUrl = url;
     return origOpen.apply(this, arguments);
   };
 
   const origSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.send = function() {
-    this.addEventListener('load', function() {
+  XMLHttpRequest.prototype.send = function () {
+    this.addEventListener('load', function () {
       try {
         if (this.responseType === '' || this.responseType === 'text') {
           processInterceptedText(this._ntpUrl, this.responseText);
@@ -147,17 +258,20 @@
   };
 
   const origFetch = window.fetch;
-  window.fetch = async function(...args) {
+  window.fetch = async function (...args) {
     const res = await origFetch.apply(this, args);
     try {
       const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
       if (url.includes('nflxvideo') || url.includes('timedtext') || url.includes('?o=')) {
-        // 영상/오디오 조각 같은 큰 바이너리는 text()로 읽지 않는다
         const ct = res.headers.get('content-type') || '';
         const len = parseInt(res.headers.get('content-length') || '0', 10);
         const isMedia = /^(video|audio|image)\//i.test(ct);
         if (!isMedia && !(len > MAX_SUB_BYTES)) {
-          res.clone().text().then(txt => processInterceptedText(url, txt)).catch(() => {});
+          res
+            .clone()
+            .text()
+            .then((txt) => processInterceptedText(url, txt))
+            .catch(() => {});
         }
       }
     } catch (e) {}
@@ -179,14 +293,36 @@
       secondaryLang: 'ko',
       pass1SubMode: 'none',
       pass2SubMode: 'dual',
-      leadPaddingSec: 0.30,
-      subSyncOffsetSec: 0.0
+      leadPaddingSec: 0.3,
+      subSyncOffsetSec: 0.0,
+      primaryFontSize: 26,
+      secondaryFontSize: 22,
+      subBottomPct: 9,
+      subBgOpacity: 0.72
     };
+
+    const VALID_MODES = new Set(['none', 'primary', 'secondary', 'dual']);
+    const clampNum = (val, min, max, fallback) =>
+      typeof val === 'number' && Number.isFinite(val) ? Math.min(max, Math.max(min, val)) : fallback;
 
     let settings = { ...defaultSettings };
     try {
       const saved = JSON.parse(localStorage.getItem('ntp_settings_v3'));
-      if (saved) settings = { ...defaultSettings, ...saved };
+      if (saved && typeof saved === 'object') {
+        settings = {
+          isEnabled: typeof saved.isEnabled === 'boolean' ? saved.isEnabled : defaultSettings.isEnabled,
+          primaryLang: typeof saved.primaryLang === 'string' && saved.primaryLang ? saved.primaryLang : defaultSettings.primaryLang,
+          secondaryLang: typeof saved.secondaryLang === 'string' && saved.secondaryLang ? saved.secondaryLang : defaultSettings.secondaryLang,
+          pass1SubMode: VALID_MODES.has(saved.pass1SubMode) ? saved.pass1SubMode : defaultSettings.pass1SubMode,
+          pass2SubMode: VALID_MODES.has(saved.pass2SubMode) ? saved.pass2SubMode : defaultSettings.pass2SubMode,
+          leadPaddingSec: clampNum(saved.leadPaddingSec, 0, 1.2, defaultSettings.leadPaddingSec),
+          subSyncOffsetSec: clampNum(saved.subSyncOffsetSec, -1.5, 1.5, defaultSettings.subSyncOffsetSec),
+          primaryFontSize: clampNum(saved.primaryFontSize, 16, 48, defaultSettings.primaryFontSize),
+          secondaryFontSize: clampNum(saved.secondaryFontSize, 14, 42, defaultSettings.secondaryFontSize),
+          subBottomPct: clampNum(saved.subBottomPct, 3, 30, defaultSettings.subBottomPct),
+          subBgOpacity: clampNum(saved.subBgOpacity, 0, 1, defaultSettings.subBgOpacity)
+        };
+      }
     } catch (e) {}
 
     function saveSettings() {
@@ -200,6 +336,7 @@
     let isRewinding = false;
     let osdHideTimer = null;
     let lastSeekAt = 0;
+    let cancelActiveSeek = null;
 
     // DOM 폴백 상태
     let domCurrentText = '';
@@ -207,15 +344,17 @@
     let domPass2Seen = false;
     let recentLinesHistory = [];
 
-    // 타임스탬프 상태
+    // 타임스탬프 상태 & 렌더 캐시
     let activeCueIndex = -1;
+    let lastAnchorLang = null;
+    let lastRenderKey = '';
 
     // 자막 트랙 로딩 상태
     let trackLoading = false;
     let loadingPromise = null;
     let loadEpoch = 0;
     let initialPreloadDone = false;
-    let currentVideoId = getVideoIdFromPath(); // 첫 로드 때 이미 받은 자막을 지우지 않도록 현재 값으로 시작
+    let currentVideoId = getVideoIdFromPath();
 
     const SUB_MODE_LABELS = {
       none: '무자막',
@@ -296,6 +435,40 @@
       </div>
 
       <div class="ntp-section-divider">
+        <div class="ntp-menu-col">
+          <label class="ntp-menu-label" for="ntp-opt-p-size">
+            <span>기본 자막 크기</span>
+            <strong id="ntp-p-size-val">${settings.primaryFontSize}px</strong>
+          </label>
+          <input type="range" id="ntp-opt-p-size" min="16" max="48" step="1" value="${settings.primaryFontSize}" />
+        </div>
+
+        <div class="ntp-menu-col">
+          <label class="ntp-menu-label" for="ntp-opt-s-size">
+            <span>보조 자막 크기</span>
+            <strong id="ntp-s-size-val">${settings.secondaryFontSize}px</strong>
+          </label>
+          <input type="range" id="ntp-opt-s-size" min="14" max="42" step="1" value="${settings.secondaryFontSize}" />
+        </div>
+
+        <div class="ntp-menu-col">
+          <label class="ntp-menu-label" for="ntp-opt-bottom">
+            <span>자막 위치 (하단 여백)</span>
+            <strong id="ntp-bottom-val">${settings.subBottomPct}%</strong>
+          </label>
+          <input type="range" id="ntp-opt-bottom" min="3" max="30" step="1" value="${settings.subBottomPct}" />
+        </div>
+
+        <div class="ntp-menu-col">
+          <label class="ntp-menu-label" for="ntp-opt-bg">
+            <span>자막 배경 투명도</span>
+            <strong id="ntp-bg-val">${Math.round(settings.subBgOpacity * 100)}%</strong>
+          </label>
+          <input type="range" id="ntp-opt-bg" min="0" max="1" step="0.05" value="${settings.subBgOpacity}" />
+        </div>
+      </div>
+
+      <div class="ntp-section-divider">
         <div class="ntp-hint ntp-keys">
           <kbd>←</kbd> 이전 대사 &nbsp; <kbd>→</kbd> 다음 대사<br>
           <kbd>R</kbd> 이 대사 다시 듣기 &nbsp; <kbd>\\</kbd> ON/OFF
@@ -318,13 +491,12 @@
     const toast = document.createElement('div');
     toast.id = 'ntp-toast';
 
-    // 전체화면일 때는 전체화면 요소 안으로 UI를 옮겨야 보인다
     const uiNodes = [panel, menu, subWrapper, toast];
     function mountUI() {
       const fe = document.fullscreenElement;
       const useFs = fe && fe !== document.documentElement && fe !== document.body && fe.tagName !== 'VIDEO';
       const host = useFs ? fe : document.body;
-      uiNodes.forEach(n => {
+      uiNodes.forEach((n) => {
         if (n.parentNode !== host) host.appendChild(n);
       });
     }
@@ -347,6 +519,51 @@
     const padValText = menu.querySelector('#ntp-pad-val');
     const syncInput = menu.querySelector('#ntp-opt-sync');
     const syncValText = menu.querySelector('#ntp-sync-val');
+    const pSizeInput = menu.querySelector('#ntp-opt-p-size');
+    const pSizeVal = menu.querySelector('#ntp-p-size-val');
+    const sSizeInput = menu.querySelector('#ntp-opt-s-size');
+    const sSizeVal = menu.querySelector('#ntp-s-size-val');
+    const bottomInput = menu.querySelector('#ntp-opt-bottom');
+    const bottomVal = menu.querySelector('#ntp-bottom-val');
+    const bgInput = menu.querySelector('#ntp-opt-bg');
+    const bgVal = menu.querySelector('#ntp-bg-val');
+
+    function applySubStyle() {
+      subWrapper.style.setProperty('--ntp-primary-size', `${settings.primaryFontSize}px`);
+      subWrapper.style.setProperty('--ntp-secondary-size', `${settings.secondaryFontSize}px`);
+      subWrapper.style.setProperty('--ntp-sub-bottom', `${settings.subBottomPct}%`);
+      subWrapper.style.setProperty('--ntp-sub-bg-alpha', `${settings.subBgOpacity}`);
+    }
+    applySubStyle();
+
+    pSizeInput.addEventListener('input', (e) => {
+      settings.primaryFontSize = parseInt(e.target.value, 10);
+      pSizeVal.textContent = `${settings.primaryFontSize}px`;
+      applySubStyle();
+      saveSettings();
+    });
+    sSizeInput.addEventListener('input', (e) => {
+      settings.secondaryFontSize = parseInt(e.target.value, 10);
+      sSizeVal.textContent = `${settings.secondaryFontSize}px`;
+      applySubStyle();
+      saveSettings();
+    });
+    bottomInput.addEventListener('input', (e) => {
+      settings.subBottomPct = parseInt(e.target.value, 10);
+      bottomVal.textContent = `${settings.subBottomPct}%`;
+      applySubStyle();
+      saveSettings();
+    });
+    bgInput.addEventListener('input', (e) => {
+      settings.subBgOpacity = parseFloat(e.target.value);
+      bgVal.textContent = `${Math.round(settings.subBgOpacity * 100)}%`;
+      applySubStyle();
+      saveSettings();
+    });
+
+    [pSizeInput, sSizeInput, bottomInput, bgInput].forEach((el) => {
+      el.addEventListener('pointerup', () => el.blur());
+    });
 
     pass1Select.value = settings.pass1SubMode;
     pass2Select.value = settings.pass2SubMode;
@@ -362,8 +579,8 @@
 
     let idleTimer = null;
     function scheduleIdle() {
+      clearTimeout(idleTimer);
       const v = document.querySelector('video');
-      // 메뉴가 열려 있거나 일시정지 중이면 패널을 계속 보여준다
       if (menu.classList.contains('open') || (v && v.paused)) {
         idleTimer = setTimeout(scheduleIdle, 1000);
         return;
@@ -376,15 +593,104 @@
       idleTimer = setTimeout(scheduleIdle, 3000);
     }
 
-    // 패널을 눌러도 포커스가 버튼에 남지 않게 (이후 Space 입력이 버튼을 누르는 것 방지)
     panel.addEventListener('mousedown', (e) => {
       if (e.target.closest('button')) e.preventDefault();
     });
-    // 전체화면 컨테이너 안에서 클릭이 넷플릭스 재생/일시정지로 새지 않게
-    [panel, menu].forEach(el => {
+    [panel, menu].forEach((el) => {
       el.addEventListener('click', (e) => e.stopPropagation());
       el.addEventListener('dblclick', (e) => e.stopPropagation());
     });
+
+    // ---------- 기준 자막(Anchor) 결정 및 매칭 ----------
+    // 한국어 자막의 개수가 영어 자막보다 적으면 한국어를 반복/탐색 기준으로 사용
+    function getAnchorInfo() {
+      const pCues = getCuesForLang(settings.primaryLang);
+      const sCues = getCuesForLang(settings.secondaryLang);
+
+      const isPrimaryEn = sameLang(settings.primaryLang, 'en');
+      const isSecondaryKo = sameLang(settings.secondaryLang, 'ko');
+
+      if (isPrimaryEn && isSecondaryKo && sCues.length > 0 && pCues.length > 0 && sCues.length < pCues.length) {
+        return {
+          anchorLang: settings.secondaryLang,
+          anchorRole: 'secondary',
+          anchorCues: sCues,
+          primaryCues: pCues,
+          secondaryCues: sCues
+        };
+      }
+
+      if (pCues.length > 0) {
+        return {
+          anchorLang: settings.primaryLang,
+          anchorRole: 'primary',
+          anchorCues: pCues,
+          primaryCues: pCues,
+          secondaryCues: sCues
+        };
+      }
+
+      // 기본 언어 자막이 아직 없고 보조 언어(예: 한국어)만 있을 때 임시 기준
+      if (sCues.length > 0) {
+        return {
+          anchorLang: settings.secondaryLang,
+          anchorRole: 'secondary',
+          anchorCues: sCues,
+          primaryCues: pCues,
+          secondaryCues: sCues
+        };
+      }
+
+      return {
+        anchorLang: null,
+        anchorRole: 'primary',
+        anchorCues: [],
+        primaryCues: [],
+        secondaryCues: []
+      };
+    }
+
+    // 기준 자막(anchorCue)에 실제로 속한 상대 언어 자막 중, 현재 시점(effTime)에 맞는 1개만 반환
+    function findMatchedCueAtTime(anchorCue, targetCues, effTime) {
+      if (!anchorCue || targetCues.length === 0) return null;
+      const cStart = anchorCue.start;
+      const cEnd = anchorCue.end;
+
+      const belonging = [];
+      let bestFallback = null;
+      let maxOverlap = 0;
+
+      for (const t of targetCues) {
+        if (t.end <= cStart) continue;
+        if (t.start >= cEnd) break;
+
+        const overlap = Math.min(cEnd, t.end) - Math.max(cStart, t.start);
+        if (overlap > maxOverlap) {
+          maxOverlap = overlap;
+          bestFallback = t;
+        }
+
+        // 자막의 중심 시점이 기준 구간 안에 있거나, 길이의 50% 이상이 겹칠 때만 소속으로 인정
+        const mid = (t.start + t.end) / 2;
+        const tDur = Math.max(0.05, t.end - t.start);
+        if ((mid >= cStart && mid <= cEnd) || overlap / tDur >= 0.5) {
+          belonging.push(t);
+        }
+      }
+
+      if (belonging.length === 0) return bestFallback;
+      if (belonging.length === 1) return belonging[0];
+
+      // 2개 이상이면 다발로 합치지 않고 현재 재생 시점에 맞는 1개만 선택
+      const active = belonging.find((t) => effTime >= t.start && effTime < t.end);
+      if (active) return active;
+
+      // 자막 사이 짧은 공백 구간에서는 직전 또는 가장 가까운 1개 유지
+      for (let i = belonging.length - 1; i >= 0; i--) {
+        if (effTime >= belonging[i].start) return belonging[i];
+      }
+      return belonging[0];
+    }
 
     // ---------- 자막 표시 제어 ----------
     function getCurrentSubMode() {
@@ -393,25 +699,77 @@
     }
 
     function applySubVisibility() {
-      if (!settings.isEnabled) {
-        document.body.classList.remove('ntp-hide-primary');
+      document.body.classList.toggle('ntp-enabled', settings.isEnabled);
+      if (!settings.isEnabled || isRewinding || trackLoading) {
+        primarySubEl.style.display = 'none';
         secondarySubEl.style.display = 'none';
-        return;
+        lastRenderKey = '';
       }
+    }
 
-      // 되감기/트랙 로딩 중에는 자막이 깜빡이지 않도록 숨김 유지
-      if (isRewinding || trackLoading) {
-        document.body.classList.add('ntp-hide-primary');
+    function renderCustomSubtitles(currentTime = 0) {
+      if (!settings.isEnabled || isRewinding || trackLoading) {
+        primarySubEl.style.display = 'none';
         secondarySubEl.style.display = 'none';
+        lastRenderKey = '';
         return;
       }
 
       const mode = getCurrentSubMode();
+      const info = getAnchorInfo();
+      const effTime = currentTime - settings.subSyncOffsetSec;
+
       const showPrimary = mode === 'primary' || mode === 'dual';
-      document.body.classList.toggle('ntp-hide-primary', !showPrimary);
+      let showSecondary = mode === 'secondary' || mode === 'dual';
+      if (sameLang(settings.primaryLang, settings.secondaryLang) && mode === 'dual') {
+        showSecondary = false;
+      }
+
+      let primaryText = '';
+      let secondaryText = '';
+
+      if (info.anchorCues.length > 0) {
+        const cue = activeCueIndex !== -1 ? info.anchorCues[activeCueIndex] : null;
+        if (cue) {
+          if (info.anchorRole === 'primary') {
+            primaryText = cue.text;
+            if (showSecondary) {
+              const matched = findMatchedCueAtTime(cue, info.secondaryCues, effTime);
+              if (matched) secondaryText = matched.text;
+            }
+          } else {
+            secondaryText = cue.text;
+            if (showPrimary) {
+              const matched = findMatchedCueAtTime(cue, info.primaryCues, effTime);
+              if (matched) primaryText = matched.text;
+            }
+          }
+        }
+      } else {
+        primaryText = domCurrentText || '';
+      }
+
+      const renderKey = `${showPrimary ? primaryText : ''}|${showSecondary ? secondaryText : ''}`;
+      if (renderKey === lastRenderKey) return;
+      lastRenderKey = renderKey;
+
+      if (showPrimary && primaryText) {
+        primarySubEl.textContent = primaryText;
+        primarySubEl.style.display = 'block';
+      } else {
+        primarySubEl.style.display = 'none';
+      }
+
+      if (showSecondary && secondaryText) {
+        secondarySubEl.textContent = secondaryText;
+        secondarySubEl.style.display = 'block';
+      } else {
+        secondarySubEl.style.display = 'none';
+      }
     }
 
     function updateUI() {
+      lastRenderKey = '';
       applySubVisibility();
 
       if (!settings.isEnabled) {
@@ -432,6 +790,10 @@
     }
 
     function resetState() {
+      if (cancelActiveSeek) {
+        cancelActiveSeek();
+        cancelActiveSeek = null;
+      }
       phase = 'PASS_1';
       isRewinding = false;
       domCurrentText = '';
@@ -450,11 +812,29 @@
     }
 
     // ---------- 자막 트랙 ----------
+    // English [CC](ASSISTIVE)도 포함하되, 같은 bcp47이 있으면 일반 자막을 우선 선택
     function getValidTracks() {
       const player = getNetflixPlayer();
       if (!player || typeof player.getTimedTextTrackList !== 'function') return [];
       const tracks = player.getTimedTextTrackList() || [];
-      return tracks.filter(t => t && t.bcp47 && !t.isForcedNarrative && t.trackType !== 'ASSISTIVE');
+
+      const byLang = new Map();
+      for (const t of tracks) {
+        if (!t || !t.bcp47 || t.bcp47 === 'none') continue;
+        if (t.isNoneTrack || t.trackType === 'NONE' || t.isForcedNarrative) continue;
+
+        const key = t.bcp47.toLowerCase();
+        const existing = byLang.get(key);
+        const isAssistive = t.trackType === 'ASSISTIVE' || t.rawTrackType === 'closedcaptions';
+
+        if (!existing) {
+          byLang.set(key, { track: t, isAssistive });
+        } else if (existing.isAssistive && !isAssistive) {
+          byLang.set(key, { track: t, isAssistive });
+        }
+      }
+
+      return Array.from(byLang.values()).map((v) => v.track);
     }
 
     function setNetflixTrackByLang(langCode) {
@@ -462,8 +842,8 @@
       if (!player || typeof player.setTimedTextTrack !== 'function') return;
       const tracks = getValidTracks();
       const match =
-        tracks.find(t => t.bcp47?.toLowerCase() === langCode.toLowerCase()) ||
-        tracks.find(t => sameLang(t.bcp47, langCode));
+        tracks.find((t) => t.bcp47?.toLowerCase() === langCode.toLowerCase()) ||
+        tracks.find((t) => sameLang(t.bcp47, langCode));
       if (match) {
         try {
           player.setTimedTextTrack(match);
@@ -471,33 +851,37 @@
       }
     }
 
-    // 정확히 일치하는 언어를 먼저, 없으면 같은 계열(en-US ↔ en)을 사용
     function getCuesForLang(langCode) {
       if (!langCode) return [];
-      const keys = Object.keys(capturedSubtitles);
+      const bucket = getSubtitleBucket(currentVideoId || getVideoIdFromPath() || '__global__');
+      const keys = Object.keys(bucket);
       const lc = langCode.toLowerCase();
-      const key = keys.find(k => k.toLowerCase() === lc) || keys.find(k => sameLang(k, langCode));
-      return key ? capturedSubtitles[key] : [];
+      const key = keys.find((k) => k.toLowerCase() === lc) || keys.find((k) => sameLang(k, langCode));
+      return key ? bucket[key] : [];
     }
 
     const hasCues = (lang) => getCuesForLang(lang).length > 0;
 
     function updateSubStatusHint() {
-      const mark = (lang) => hasCues(lang) ? '✅' : (trackLoading ? '⏳' : '❌');
+      const mark = (lang) => (hasCues(lang) ? '✅' : trackLoading ? '⏳' : '❌');
       const lines = [`기본 ${settings.primaryLang} ${mark(settings.primaryLang)}`];
       if (sameLang(settings.primaryLang, settings.secondaryLang)) {
         lines.push('보조 언어가 기본 언어와 같아 이중 자막이 한 줄로만 나와요');
       } else {
         lines.push(`보조 ${settings.secondaryLang} ${mark(settings.secondaryLang)}`);
       }
-      if (!trackLoading && !hasCues(settings.primaryLang)) {
-        lines.push('기본 자막을 못 가져와 화면 자막 기준(정밀도 낮음)으로 동작해요');
+
+      const info = getAnchorInfo();
+      if (info.anchorLang) {
+        lines.push(`반복 기준: ${info.anchorLang}`);
+      } else if (!trackLoading) {
+        lines.push('자막을 못 가져와 화면 자막 기준(정밀도 낮음)으로 동작해요');
       }
       subStatusHint.textContent = lines.join('  ·  ');
     }
 
     function waitForCapture(lang, timeoutMs) {
-      return new Promise(resolve => {
+      return new Promise((resolve) => {
         if (hasCues(lang)) return resolve(true);
         const t0 = Date.now();
         const timer = setInterval(() => {
@@ -512,7 +896,6 @@
       });
     }
 
-    // 기본/보조 자막 데이터를 확보한 뒤 항상 기본 언어 트랙으로 복귀
     function ensureTracksLoaded() {
       if (loadingPromise) return loadingPromise;
 
@@ -543,6 +926,7 @@
         } finally {
           if (epoch === loadEpoch) {
             trackLoading = false;
+            lastRenderKey = '';
             applySubVisibility();
             updateSubStatusHint();
           }
@@ -562,14 +946,16 @@
 
       const populate = (selectEl, selectedLang) => {
         selectEl.innerHTML = '';
-        tracks.forEach(t => {
+        tracks.forEach((t) => {
           const opt = document.createElement('option');
           opt.value = t.bcp47;
-          opt.textContent = `${t.displayName || t.bcp47} (${t.bcp47})`;
+          const isCC = t.trackType === 'ASSISTIVE' || t.rawTrackType === 'closedcaptions';
+          const name = t.displayName || t.bcp47;
+          opt.textContent = `${name}${isCC && !name.includes('CC') ? ' [CC]' : ''} (${t.bcp47})`;
           selectEl.appendChild(opt);
         });
-        let idx = tracks.findIndex(t => t.bcp47.toLowerCase() === selectedLang.toLowerCase());
-        if (idx < 0) idx = tracks.findIndex(t => sameLang(t.bcp47, selectedLang));
+        let idx = tracks.findIndex((t) => t.bcp47.toLowerCase() === selectedLang.toLowerCase());
+        if (idx < 0) idx = tracks.findIndex((t) => sameLang(t.bcp47, selectedLang));
         if (idx >= 0) selectEl.selectedIndex = idx;
       };
 
@@ -577,82 +963,53 @@
       populate(secondaryLangSelect, settings.secondaryLang);
     }
 
-    window.addEventListener('ntp-sub-captured', updateSubStatusHint);
+    window.addEventListener('ntp-sub-captured', () => {
+      const info = getAnchorInfo();
+      if (info.anchorLang !== lastAnchorLang) {
+        lastAnchorLang = info.anchorLang;
+        if (!isRewinding) {
+          activeCueIndex = -1;
+          phase = 'PASS_1';
+        }
+      }
+      lastRenderKey = '';
+      updateSubStatusHint();
+    });
 
-    // 새 영상(다른 회차)으로 넘어가면 이전 회차 자막 데이터를 버린다
-    function onVideoChanged() {
-      Object.keys(capturedSubtitles).forEach(k => delete capturedSubtitles[k]);
+    function onVideoChanged(newVid) {
+      pruneOldBuckets(newVid);
       loadEpoch++;
       loadingPromise = null;
       trackLoading = false;
       initialPreloadDone = false;
+      lastAnchorLang = null;
       recentLinesHistory = [];
       resetState();
       updateSubStatusHint();
       wakePanel();
     }
 
-    // ---------- 커스텀 자막 렌더링 ----------
-    // 현재 추적 중인 대사 딱 1개만 화면에 렌더링
-    function renderCustomSubtitles(videoTime) {
-      const pCues = getCuesForLang(settings.primaryLang);
-      const useCustomPrimary = settings.isEnabled && pCues.length > 0;
-      document.body.classList.toggle('ntp-custom-primary', useCustomPrimary);
-
-      if (isRewinding || trackLoading || !settings.isEnabled) {
-        primarySubEl.style.display = 'none';
-        secondarySubEl.style.display = 'none';
-        return;
-      }
-
-      const mode = getCurrentSubMode();
-      const showPrimary = mode === 'primary' || mode === 'dual';
-      let showSecondary = mode === 'secondary' || mode === 'dual';
-      // 기본/보조 언어가 같으면 같은 문장이 두 번 나오지 않게
-      if (sameLang(settings.primaryLang, settings.secondaryLang) && useCustomPrimary && mode === 'dual') {
-        showSecondary = false;
-      }
-
-      // 1) 기본 자막: 현재 activeCueIndex의 대사 딱 1개만 출력
-      if (useCustomPrimary && showPrimary && activeCueIndex !== -1 && pCues[activeCueIndex]) {
-        const text = pCues[activeCueIndex].text;
-        if (primarySubEl.textContent !== text) primarySubEl.textContent = text;
-        primarySubEl.style.display = 'block';
-      } else {
-        primarySubEl.style.display = 'none';
-      }
-
-      // 2) 보조 자막: 현재 시점에 해당하는 단일 자막 1개만 출력
-      const secCues = getCuesForLang(settings.secondaryLang);
-      if (showSecondary && secCues.length > 0) {
-        const adjustedTime = videoTime - settings.subSyncOffsetSec;
-        const activeSec = secCues.find(c => adjustedTime >= c.start && adjustedTime < c.end);
-        if (activeSec) {
-          if (secondarySubEl.textContent !== activeSec.text) secondarySubEl.textContent = activeSec.text;
-          secondarySubEl.style.display = 'block';
-        } else {
-          secondarySubEl.style.display = 'none';
-        }
-      } else {
-        secondarySubEl.style.display = 'none';
-      }
-    }
-
     // ---------- 이동(seek) ----------
-    // 마우스를 움직이면 숨겨둔 재생바(OSD)와 패널을 다시 보여준다
-    window.addEventListener('mousemove', () => {
-      if (!location.pathname.startsWith('/watch')) return;
-      wakePanel();
-      if (!document.body.classList.contains('ntp-hide-osd')) return;
-      // 되감기 직후(0.3초 이내)의 미세한 떨림은 무시
-      if (Date.now() - lastSeekAt > 300) {
-        clearTimeout(osdHideTimer);
-        document.body.classList.remove('ntp-hide-osd');
-      }
-    }, { passive: true });
+    window.addEventListener(
+      'mousemove',
+      () => {
+        if (!location.pathname.startsWith('/watch')) return;
+        wakePanel();
+        if (!document.body.classList.contains('ntp-hide-osd')) return;
+        if (Date.now() - lastSeekAt > 300) {
+          clearTimeout(osdHideTimer);
+          document.body.classList.remove('ntp-hide-osd');
+        }
+      },
+      { passive: true }
+    );
 
-    // 재생바(OSD)와 자막 깜빡임 없이 이동. 실제로 도착한 뒤에만 다음 판정을 재개한다.
     function seekWithoutOSD(video, targetSec, onComplete) {
+      if (cancelActiveSeek) {
+        cancelActiveSeek();
+        cancelActiveSeek = null;
+      }
+
       const safeTarget = Math.max(0, targetSec);
       isRewinding = true;
       lastSeekAt = Date.now();
@@ -662,31 +1019,46 @@
       document.body.classList.add('ntp-hide-osd');
 
       let finished = false;
+      let finishTimer = null;
       const startedAt = Date.now();
+
+      const cleanup = () => {
+        finished = true;
+        clearInterval(poll);
+        clearTimeout(finishTimer);
+        video.removeEventListener('seeked', onSeeked);
+      };
+      cancelActiveSeek = cleanup;
 
       const finishSeek = () => {
         if (finished) return;
-        finished = true;
-        clearInterval(poll);
+        cleanup();
+        if (cancelActiveSeek === cleanup) cancelActiveSeek = null;
         if (video.paused) video.play().catch(() => {});
 
-        setTimeout(() => {
+        finishTimer = setTimeout(() => {
           isRewinding = false;
           lastSeekAt = Date.now();
           if (typeof onComplete === 'function') onComplete();
           updateUI();
         }, 60);
 
-        // 넷플릭스 자체 OSD가 완전히 사라질 때까지(약 4.5초) 숨김 유지
         osdHideTimer = setTimeout(() => {
           document.body.classList.remove('ntp-hide-osd');
         }, 4500);
       };
 
-      // 느린 seek에서 도착 전에 다음 단계로 넘어가 반복이 생략되는 것을 막는다
+      const onSeeked = () => {
+        if (Math.abs(video.currentTime - safeTarget) < 0.8) {
+          finishSeek();
+        }
+      };
+      video.addEventListener('seeked', onSeeked);
+
       const poll = setInterval(() => {
-        const arrived = !video.seeking && Math.abs(video.currentTime - safeTarget) < 1.0;
-        if (arrived || Date.now() - startedAt > 2500) finishSeek();
+        const elapsed = Date.now() - startedAt;
+        const arrived = !video.seeking && Math.abs(video.currentTime - safeTarget) < 0.35 && elapsed > 80;
+        if (arrived || elapsed > 2500) finishSeek();
       }, 50);
 
       try {
@@ -702,62 +1074,60 @@
     // ---------- 대사 이동 ----------
     const cueSeekTime = (cue) => cue.start + settings.subSyncOffsetSec - settings.leadPaddingSec;
 
-    function findCurrentCueIndex(pCues, now) {
-      if (activeCueIndex !== -1 && pCues[activeCueIndex]) return activeCueIndex;
+    function findCurrentCueIndex(cues, now) {
+      if (activeCueIndex !== -1 && cues[activeCueIndex]) return activeCueIndex;
       const eff = now - settings.subSyncOffsetSec;
-      return pCues.findIndex(c => eff >= c.start - settings.leadPaddingSec && eff < c.end);
+      return cues.findIndex((c) => eff >= c.start - settings.leadPaddingSec && eff < c.end);
     }
 
-    function findLastEndedIndex(pCues, now) {
+    function findLastEndedIndex(cues, now) {
       const eff = now - settings.subSyncOffsetSec;
-      for (let i = pCues.length - 1; i >= 0; i--) {
-        if (pCues[i].end <= eff) return i;
+      for (let i = cues.length - 1; i >= 0; i--) {
+        if (cues[i].end <= eff) return i;
       }
       return -1;
     }
 
-    function findNextIndex(pCues, now) {
+    function findNextIndex(cues, now) {
       const eff = now - settings.subSyncOffsetSec;
-      return pCues.findIndex(c => c.start - settings.leadPaddingSec > eff);
+      return cues.findIndex((c) => c.start - settings.leadPaddingSec > eff);
     }
 
-    function jumpToCue(video, pCues, idx, label) {
-      const target = Math.min(Math.max(idx, 0), pCues.length - 1);
+    function jumpToCue(video, cues, idx, label) {
+      const target = Math.min(Math.max(idx, 0), cues.length - 1);
       phase = 'PASS_1';
       activeCueIndex = target;
-      seekWithoutOSD(video, cueSeekTime(pCues[target]));
+      seekWithoutOSD(video, cueSeekTime(cues[target]));
       showToast(label);
     }
 
-    // kind: 'prev' | 'next' | 'replay'
     function navigateLine(kind) {
       const video = document.querySelector('video');
       if (!video) return;
 
-      const pCues = getCuesForLang(settings.primaryLang);
+      const { anchorCues } = getAnchorInfo();
       const now = video.currentTime;
 
-      if (pCues.length > 0) {
-        const cur = findCurrentCueIndex(pCues, now);
+      if (anchorCues.length > 0) {
+        const cur = findCurrentCueIndex(anchorCues, now);
 
         if (kind === 'prev') {
-          const idx = cur !== -1 ? cur - 1 : findLastEndedIndex(pCues, now);
-          jumpToCue(video, pCues, idx, '◀ 이전 대사');
+          const idx = cur !== -1 ? cur - 1 : findLastEndedIndex(anchorCues, now);
+          jumpToCue(video, anchorCues, idx, '◀ 이전 대사');
         } else if (kind === 'replay') {
-          const idx = cur !== -1 ? cur : findLastEndedIndex(pCues, now);
-          jumpToCue(video, pCues, idx, '↻ 다시 듣기');
+          const idx = cur !== -1 ? cur : findLastEndedIndex(anchorCues, now);
+          jumpToCue(video, anchorCues, idx, '↻ 다시 듣기');
         } else {
-          const idx = cur !== -1 ? cur + 1 : findNextIndex(pCues, now);
-          if (idx === -1 || idx >= pCues.length) {
+          const idx = cur !== -1 ? cur + 1 : findNextIndex(anchorCues, now);
+          if (idx === -1 || idx >= anchorCues.length) {
             showToast('마지막 대사예요');
             return;
           }
-          jumpToCue(video, pCues, idx, '다음 대사 ▶');
+          jumpToCue(video, anchorCues, idx, '다음 대사 ▶');
         }
         return;
       }
 
-      // DOM 폴백: 화면에서 본 대사 기록만 사용 가능
       if (kind === 'next') {
         showToast('다음 대사 이동은 자막 데이터가 필요해요');
         return;
@@ -806,7 +1176,6 @@
       }
     });
 
-    // 설정 조작 후에는 포커스를 풀어서 단축키/Space가 다시 영상에 먹히게 한다
     menu.addEventListener('change', (e) => {
       if (e.target && typeof e.target.blur === 'function') e.target.blur();
     });
@@ -824,6 +1193,7 @@
     secondaryLangSelect.addEventListener('change', (e) => {
       settings.secondaryLang = e.target.value;
       saveSettings();
+      resetState();
       ensureTracksLoaded();
     });
 
@@ -851,39 +1221,43 @@
       saveSettings();
     });
 
-    window.addEventListener('keydown', (e) => {
-      const t = e.target;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-      if (!location.pathname.startsWith('/watch')) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Escape' && menu.classList.contains('open')) {
+          e.preventDefault();
+          e.stopPropagation();
+          menu.classList.remove('open');
+          return;
+        }
 
-      // 한글 입력 상태에서도 동작하도록 e.code 사용 (한국 키보드의 ₩ 포함)
-      const isBackslash = e.code === 'Backslash' || e.key === '\\' || e.key === '₩';
-      const isReplay = e.code === 'KeyR';
-      const cuesReady = getCuesForLang(settings.primaryLang).length > 0;
+        const t = e.target;
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+        if (!location.pathname.startsWith('/watch')) return;
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-      let action = null;
-      if (isBackslash) action = 'toggle';
-      else if (settings.isEnabled && e.key === 'ArrowLeft') action = 'prev';
-      else if (settings.isEnabled && e.key === 'ArrowRight' && cuesReady) action = 'next';
-      else if (settings.isEnabled && isReplay) action = 'replay';
+        const isBackslash = e.code === 'Backslash' || e.key === '\\' || e.key === '₩';
+        const isReplay = e.code === 'KeyR';
+        const cuesReady = getAnchorInfo().anchorCues.length > 0;
 
-      if (!action) return;
+        let action = null;
+        if (isBackslash) action = 'toggle';
+        else if (settings.isEnabled && e.key === 'ArrowLeft') action = 'prev';
+        else if (settings.isEnabled && e.key === 'ArrowRight' && cuesReady) action = 'next';
+        else if (settings.isEnabled && isReplay) action = 'replay';
 
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.repeat) return; // 키를 꾹 눌러도 한 번만 실행
+        if (!action) return;
 
-      wakePanel();
-      if (action === 'toggle') toggleMode();
-      else navigateLine(action);
-    }, true);
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
 
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && menu.classList.contains('open')) {
-        menu.classList.remove('open');
-      }
-    });
+        wakePanel();
+        if (action === 'toggle') toggleMode();
+        else navigateLine(action);
+      },
+      true
+    );
 
     function getDomSubtitleText() {
       const container = document.querySelector('.player-timedtext');
@@ -899,7 +1273,7 @@
       panel.style.display = isWatchPage ? 'flex' : 'none';
 
       if (!isWatchPage) {
-        document.body.classList.remove('ntp-hide-primary', 'ntp-hide-osd', 'ntp-custom-primary');
+        document.body.classList.remove('ntp-enabled', 'ntp-hide-osd');
         primarySubEl.style.display = 'none';
         secondarySubEl.style.display = 'none';
         toast.classList.remove('show');
@@ -912,7 +1286,7 @@
       const vid = getVideoIdFromPath();
       if (vid && vid !== currentVideoId) {
         currentVideoId = vid;
-        onVideoChanged();
+        onVideoChanged(vid);
       }
 
       if (!panel.isConnected || !subWrapper.isConnected) mountUI();
@@ -933,36 +1307,34 @@
       if (!video.dataset.ntpBound) {
         video.dataset.ntpBound = '1';
         video.addEventListener('seeking', () => {
-          // 우리가 직접 일으킨 seek(및 그 직후의 재-seek)는 무시
           if (isRewinding || Date.now() - lastSeekAt < 800) return;
           resetState();
         });
       }
 
       if (settings.isEnabled && !video.paused && !isRewinding && !trackLoading) {
-        const pCues = getCuesForLang(settings.primaryLang);
+        const { anchorCues } = getAnchorInfo();
         const now = video.currentTime;
 
-        // [A] 타임스탬프 기반 정밀 제어
-        if (pCues.length > 0) {
+        // [A] 타임스탬프 기반 정밀 제어 (한국어/영어 개수 비교 후 선택된 기준 자막 사용)
+        if (anchorCues.length > 0) {
           const effectiveTime = now - settings.subSyncOffsetSec;
 
           if (phase === 'PASS_1') {
             if (activeCueIndex === -1) {
-              const foundIdx = pCues.findIndex(
-                c => effectiveTime >= (c.start - settings.leadPaddingSec) && effectiveTime < c.end - 0.08
+              const foundIdx = anchorCues.findIndex(
+                (c) => effectiveTime >= c.start - settings.leadPaddingSec && effectiveTime < c.end - 0.08
               );
               if (foundIdx !== -1) {
                 activeCueIndex = foundIdx;
                 updateUI();
               }
             } else {
-              const cue = pCues[activeCueIndex];
+              const cue = anchorCues[activeCueIndex];
               if (!cue) {
                 activeCueIndex = -1;
               } else {
-                // 다음 대사가 화면에 뜨기 직전(0.05초 전)에 즉시 2회차로 되감기
-                const nextCue = pCues[activeCueIndex + 1];
+                const nextCue = anchorCues[activeCueIndex + 1];
                 const endBoundary = nextCue ? Math.min(cue.end, nextCue.start - 0.05) : cue.end;
 
                 if (effectiveTime >= endBoundary) {
@@ -972,12 +1344,11 @@
               }
             }
           } else if (phase === 'PASS_2') {
-            const cue = pCues[activeCueIndex];
+            const cue = anchorCues[activeCueIndex];
             if (!cue) {
               resetState();
             } else {
-              // 다음 자막이 붙어있을 경우, 다음 자막이 뜨기 0.06초 전에 미리 1회차로 전환
-              const nextCue = pCues[activeCueIndex + 1];
+              const nextCue = anchorCues[activeCueIndex + 1];
               const hideBoundary = nextCue ? Math.min(cue.end, nextCue.start - 0.06) : cue.end;
 
               if (effectiveTime >= hideBoundary) {
