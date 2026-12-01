@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Netflix 한 문장 두 번 듣기",
+  "version": "1.4",
+  "description": "넷플릭스 대사를 정확한 타임스탬프 기반으로 2회 반복 재생하며 회차별 자막 옵션을 지원합니다.",
+  "content_scripts": [
+    {
+      "matches": ["https://www.netflix.com/*"],
+      "css": ["styles.css"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}
