@@ -7,7 +7,6 @@ body.ntp-enabled .player-timedtext * {
 
 /* 자동 되감기 및 이전 대사 이동 시 넷플릭스 기본 재생바(OSD) 강제 숨김 */
 body.ntp-hide-osd [data-uia="controls-standard"],
-body.ntp-hide-osd [data-uia*="control"],
 body.ntp-hide-osd [data-uia*="timeline"],
 body.ntp-hide-osd [data-uia*="scrubber"],
 body.ntp-hide-osd [data-uia="video-title"],
@@ -128,6 +127,23 @@ body.ntp-hide-osd .passive-tooltip {
 
 .ntp-btn-icon:hover { background: rgba(255, 255, 255, 0.25); }
 
+.ntp-mini-btn {
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e7e5e4;
+  white-space: nowrap;
+  transition: background 0.15s;
+}
+
+.ntp-mini-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
 /* 단축키 등으로 이동했을 때 잠깐 뜨는 안내 */
 #ntp-toast {
   position: fixed;
@@ -159,7 +175,7 @@ body.ntp-hide-osd .passive-tooltip {
   top: 68px;
   right: 24px;
   z-index: 999999;
-  width: 300px;
+  width: 306px;
   max-height: 82vh;
   overflow-y: auto;
   padding: 16px;
@@ -187,6 +203,14 @@ body.ntp-hide-osd .passive-tooltip {
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+
+.ntp-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
 }
 
 .ntp-section-divider {
