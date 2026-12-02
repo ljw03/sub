@@ -21,7 +21,6 @@
       const videoPlayer = window.netflix?.appContext?.state?.playerApp?.getAPI()?.videoPlayer;
       const ids = videoPlayer?.getAllPlayerSessionIds?.() || [];
       if (ids.length === 0) return null;
-      // 미리보기(motion-billboard 등) 대신 실제 시청 세션(watch-) 우선, 최신 세션 사용
       const watchIds = ids.filter((id) => typeof id === 'string' && id.startsWith('watch-'));
       const sessionId = watchIds.length > 0 ? watchIds[watchIds.length - 1] : ids[ids.length - 1];
       return sessionId ? videoPlayer.getVideoPlayerBySessionId?.(sessionId) : null;
@@ -42,6 +41,7 @@
   // 1. 네트워크 자막 인터셉터 & 타임스탬프 정규화
   // ==========================================
   const capturedSubtitlesByVideo = {};
+  const capturedRawXmlByVideo = {};
   let globalCapturedAt = 0;
 
   function getSubtitleBucket(vid = getVideoIdFromPath() || '__global__') {
@@ -51,36 +51,454 @@
     return capturedSubtitlesByVideo[vid];
   }
 
+  function getRawXmlBucket(vid = getVideoIdFromPath() || '__global__') {
+    if (!capturedRawXmlByVideo[vid]) {
+      capturedRawXmlByVideo[vid] = {};
+    }
+    return capturedRawXmlByVideo[vid];
+  }
+
   function migrateAndPruneBuckets(keepVid) {
-    // /watch 진입 직전에 __global__로 들어온 자막이 최근 15초 내 것이라면 이관
     const globalBucket = capturedSubtitlesByVideo['__global__'];
+    const globalRaw = capturedRawXmlByVideo['__global__'];
     if (keepVid && globalBucket && Date.now() - globalCapturedAt < 15000) {
       const target = getSubtitleBucket(keepVid);
+      const rawTarget = getRawXmlBucket(keepVid);
       Object.keys(globalBucket).forEach((k) => {
         if (!target[k] || globalBucket[k].length > target[k].length) {
           target[k] = globalBucket[k];
+          if (globalRaw?.[k]) rawTarget[k] = globalRaw[k];
         }
       });
     }
     Object.keys(capturedSubtitlesByVideo).forEach((k) => {
       if (k !== keepVid) delete capturedSubtitlesByVideo[k];
     });
+    Object.keys(capturedRawXmlByVideo).forEach((k) => {
+      if (k !== keepVid) delete capturedRawXmlByVideo[k];
+    });
   }
 
-  // 동시 시작 자막은 화면 세로 위치(y) 기준으로 위→아래 정렬 후 병합
-  function normalizeCues(cues) {
+  function formatSrtTime(sec) {
+    const msTotal = Math.max(0, Math.round(sec * 1000));
+    const h = String(Math.floor(msTotal / 3600000)).padStart(2, '0');
+    const m = String(Math.floor((msTotal % 3600000) / 60000)).padStart(2, '0');
+    const s = String(Math.floor((msTotal % 60000) / 1000)).padStart(2, '0');
+    const ms = String(msTotal % 1000).padStart(3, '0');
+    return `${h}:${m}:${s},${ms}`;
+  }
+
+  function downloadTextFile(filename, content, mime = 'text/plain;charset=utf-8') {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  window.ntpExport = {
+    list() {
+      const vid = getVideoIdFromPath() || '__global__';
+      const bucket = capturedSubtitlesByVideo[vid] || {};
+      const raw = capturedRawXmlByVideo[vid] || {};
+      return Object.keys(bucket).map((k) => ({
+        videoId: vid,
+        lang: k,
+        cues: bucket[k].length,
+        rawBytes: raw[k]?.length || 0
+      }));
+    },
+    downloadXml(lang = 'en') {
+      const vid = getVideoIdFromPath() || '__global__';
+      const raw = capturedRawXmlByVideo[vid] || {};
+      const key = Object.keys(raw).find((k) => sameLang(k, lang));
+      if (!key) return console.warn('캡처된 원본 XML이 없습니다:', lang, Object.keys(raw));
+      downloadTextFile(`netflix_${vid}_${key}.xml`, raw[key], 'application/xml;charset=utf-8');
+    },
+    downloadSrt(lang = 'en') {
+      const vid = getVideoIdFromPath() || '__global__';
+      const bucket = capturedSubtitlesByVideo[vid] || {};
+      const key = Object.keys(bucket).find((k) => sameLang(k, lang));
+      if (!key) return console.warn('캡처된 자막이 없습니다:', lang, Object.keys(bucket));
+      const srt = bucket[key]
+        .map((c, i) => `${i + 1}\n${formatSrtTime(c.start)} --> ${formatSrtTime(c.end)}\n${c.text}`)
+        .join('\n\n');
+      downloadTextFile(`netflix_${vid}_${key}.srt`, srt);
+    },
+    inspect(rangeSec = 10) {
+      const video = document.querySelector('video');
+      const now = video ? video.currentTime : 0;
+      const vid = getVideoIdFromPath() || '__global__';
+      const bucket = capturedSubtitlesByVideo[vid] || {};
+      const rows = [];
+      Object.entries(bucket).forEach(([lang, cues]) => {
+        cues.forEach((c, idx) => {
+          if (c.end >= now - rangeSec && c.start <= now + rangeSec) {
+            rows.push({
+              lang,
+              idx,
+              start: Number(c.start.toFixed(3)),
+              end: Number(c.end.toFixed(3)),
+              x: c.x,
+              y: c.y,
+              w: c.w,
+              h: c.h,
+              multi: !!c.isMultiSpeaker,
+              parts: c.parts ? c.parts.map((p) => p.text.replace(/\n/g, ' ')).join(' || ') : '',
+              sentParts: c.sentenceParts ? c.sentenceParts.map((p) => p.text.replace(/\n/g, ' ')).join(' || ') : '',
+              text: c.text.replace(/\n/g, ' / ')
+            });
+          }
+        });
+      });
+      rows.sort((a, b) => a.start - b.start);
+      console.table(rows);
+      return rows;
+    }
+  };
+
+  function cleanSubtitleText(raw) {
+    return (raw || '')
+      .split('\n')
+      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  // 한국어 등 기준 자막이 '- 대사 / - 대사' 형태의 2화자 대화 자막인지 판별
+  function isDialogueCueText(text) {
+    if (!text) return false;
+    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length >= 2) {
+      return lines.slice(1).some((l) => /^[-–—]/.test(l));
+    }
+    return /(?:^|\s)[-–—]\s*\S+.*\s[-–—]\s*\S+/.test(lines[0] || '');
+  }
+
+  function formatSpeakerParts(parts) {
+    return parts
+      .map((p) => (/^[-–—]\s*/.test(p.text) ? p.text : `- ${p.text}`))
+      .join('\n');
+  }
+
+  const SENTENCE_END_STRICT_RE = /(?:[.?!…]["'”’\)\]]*|--|—|♪)\s*$/;
+  const SOUND_EFFECT_ONLY_RE = /^[\(\[♪][^)\]]*[\)\]♪]$/;
+  const ABBREV_END_RE = /\b(?:MR|MRS|MS|DR|ST|JR|SR|VS)\.\s*$/i;
+  const ACRONYM_END_RE = /(?:[A-Z]\.){2,}\s*$/;
+
+  function estimateBoxWidth(text) {
+    const firstLineLen = (text || '').split('\n')[0].length;
+    return Math.min(75, Math.max(5, firstLineLen * 2.2));
+  }
+
+  // 같은 가로 위치에 쌓인 2개 이상의 완결 문장(예: YES, SIR. / DAMN IT.) 분리 후보 생성
+  function buildSentenceParts(sortedGroup) {
+    if (sortedGroup.length < 2) return null;
+    const parts = [];
+    let buf = [];
+
+    for (const item of sortedGroup) {
+      if (!buf.includes(item.text)) buf.push(item.text);
+      const trimmed = item.text.trim();
+      const isAbbrev = ABBREV_END_RE.test(trimmed) || ACRONYM_END_RE.test(trimmed);
+      if (
+        SENTENCE_END_STRICT_RE.test(trimmed) &&
+        !isAbbrev &&
+        !SOUND_EFFECT_ONLY_RE.test(trimmed)
+      ) {
+        parts.push({ text: buf.join('\n') });
+        buf = [];
+      }
+    }
+
+    if (buf.length > 0) {
+      parts.push({ text: buf.join('\n') });
+    }
+
+    if (parts.length < 2) return null;
+    if (parts.some((p) => SOUND_EFFECT_ONLY_RE.test(p.text.replace(/\n/g, ' ').trim()))) {
+      return null;
+    }
+    return parts;
+  }
+
+  // 동시 시작 자막 그룹을 정확한 박스 좌표(x, y, w, h) + 문장 종결 여부로 화자별 클러스터링
+  function clusterSpeakerGroup(group) {
+    group.sort(
+      (a, b) =>
+        (a.y ?? 999) - (b.y ?? 999) ||
+        (a.x ?? 999) - (b.x ?? 999) ||
+        (a.order ?? 0) - (b.order ?? 0)
+    );
+
+    const heights = group.map((g) => g.h).filter((v) => typeof v === 'number' && v > 1 && v < 20);
+    const defaultRowH = heights.length > 0 ? Math.min(...heights) : 5.33;
+
+    // Pass 1: 빈 줄 없이(<= 1.45행) 직전 줄과 가로 정렬/겹침이 있는 연속 줄을 같은 화자로 묶기
+    const clusters = [];
+    for (const item of group) {
+      const hasX = typeof item.x === 'number';
+      const hasY = typeof item.y === 'number';
+      const itemW = typeof item.w === 'number' && item.w > 0 ? item.w : estimateBoxWidth(item.text);
+      const itemH = typeof item.h === 'number' && item.h > 1 && item.h < 20 ? item.h : defaultRowH;
+      const itemRight = hasX ? item.x + itemW : null;
+      const itemCx = hasX ? item.x + itemW / 2 : null;
+
+      let targetCluster = null;
+
+      if (hasX && hasY) {
+        for (let i = clusters.length - 1; i >= 0; i--) {
+          const c = clusters[i];
+          if (c.lastMinX === null || c.lastY === null) continue;
+          const rowH = Math.min(c.rowH, itemH);
+          const dy = Math.abs(item.y - c.lastY);
+          if (dy > rowH * 1.45) continue;
+
+          const hOverlap =
+            itemRight !== null && c.lastRight !== null
+              ? Math.min(itemRight, c.lastRight) - Math.max(item.x, c.lastMinX)
+              : -1;
+          const leftMatch = Math.abs(item.x - c.lastMinX) < 10;
+          const rightMatch =
+            itemRight !== null && c.lastRight !== null && Math.abs(itemRight - c.lastRight) < 10;
+          const centerMatch =
+            itemCx !== null && c.lastCx !== null && Math.abs(itemCx - c.lastCx) < 14;
+
+          if (hOverlap > 0 || leftMatch || rightMatch || centerMatch) {
+            targetCluster = c;
+            break;
+          }
+        }
+      } else if (clusters.length > 0 && clusters[clusters.length - 1].lastMinX === null) {
+        targetCluster = clusters[clusters.length - 1];
+      }
+
+      if (targetCluster) {
+        if (!targetCluster.texts.includes(item.text)) {
+          targetCluster.texts.push(item.text);
+        }
+        if (hasX && hasY) {
+          targetCluster.minX = Math.min(targetCluster.minX, item.x);
+          targetCluster.right = Math.max(targetCluster.right, itemRight);
+          targetCluster.cx = (targetCluster.minX + targetCluster.right) / 2;
+          targetCluster.lastMinX = item.x;
+          targetCluster.lastRight = itemRight;
+          targetCluster.lastCx = itemCx;
+          targetCluster.lastY = Math.max(targetCluster.lastY, item.y);
+          targetCluster.rowH = Math.min(targetCluster.rowH, itemH);
+        }
+      } else {
+        clusters.push({
+          texts: [item.text],
+          minX: hasX ? item.x : null,
+          right: itemRight,
+          cx: itemCx,
+          lastMinX: hasX ? item.x : null,
+          lastRight: itemRight,
+          lastCx: itemCx,
+          y: hasY ? item.y : null,
+          lastY: hasY ? item.y : null,
+          rowH: itemH
+        });
+      }
+    }
+
+    // Pass 2: 윗줄이 문장으로 끝나지 않았는데 가로 위치만 어긋난 동일 문장 재병합
+    const mergedClusters = [];
+    for (const c of clusters) {
+      const prev = mergedClusters[mergedClusters.length - 1];
+      if (prev) {
+        const prevLastLine = (prev.texts[prev.texts.length - 1] || '').trim();
+        const currFirstLine = (c.texts[0] || '').trim();
+        const dy =
+          typeof prev.lastY === 'number' && typeof c.y === 'number'
+            ? Math.abs(c.y - prev.lastY)
+            : 0;
+        const rowH = Math.min(prev.rowH, c.rowH);
+
+        const prevEndsSentence = SENTENCE_END_STRICT_RE.test(prevLastLine);
+        const currStartsDash = /^[-–—]\s*/.test(currFirstLine);
+        const isSoundEffect =
+          SOUND_EFFECT_ONLY_RE.test(prevLastLine) || SOUND_EFFECT_ONLY_RE.test(currFirstLine);
+
+        if (!prevEndsSentence && !currStartsDash && !isSoundEffect && dy <= rowH * 2.2) {
+          for (const t of c.texts) {
+            if (!prev.texts.includes(t)) prev.texts.push(t);
+          }
+          if (typeof c.minX === 'number') {
+            prev.minX = prev.minX === null ? c.minX : Math.min(prev.minX, c.minX);
+            prev.right = prev.right === null ? c.right : Math.max(prev.right, c.right);
+            prev.cx = (prev.minX + prev.right) / 2;
+            prev.lastMinX = c.lastMinX;
+            prev.lastRight = c.lastRight;
+            prev.lastCx = c.lastCx;
+          }
+          if (typeof c.lastY === 'number') {
+            prev.lastY = prev.lastY === null ? c.lastY : Math.max(prev.lastY, c.lastY);
+          }
+          continue;
+        }
+      }
+      mergedClusters.push(c);
+    }
+
+    const parts = mergedClusters
+      .map((c) => ({
+        text: c.texts.join('\n'),
+        x: c.minX,
+        right: c.right,
+        cx: c.cx,
+        lastMinX: c.lastMinX,
+        lastRight: c.lastRight,
+        y: c.y,
+        lastY: c.lastY,
+        rowH: c.rowH
+      }))
+      .filter((p) => p.text);
+
+    // Pass 3: 실제 2화자 동시 출력 검증 (문장 경계 + 효과음 제외 + 빈 줄 또는 가로 분리)
+    let isMultiSpeaker = false;
+    if (parts.length >= 2) {
+      const hasSoundEffectOnly = parts.some((p) =>
+        SOUND_EFFECT_ONLY_RE.test(p.text.replace(/\n/g, ' ').trim())
+      );
+
+      let allValidBoundaries = !hasSoundEffectOnly;
+      for (let i = 0; i < parts.length - 1 && allValidBoundaries; i++) {
+        const prevText = parts[i].text.trim();
+        const nextText = parts[i + 1].text.trim();
+        if (!SENTENCE_END_STRICT_RE.test(prevText) && !/^[-–—]\s*/.test(nextText)) {
+          allValidBoundaries = false;
+        }
+      }
+
+      const validYs = parts.map((p) => p.y).filter((v) => typeof v === 'number');
+      const ySpread = validYs.length >= 2 ? Math.max(...validYs) - Math.min(...validYs) : 0;
+
+      if (allValidBoundaries && ySpread <= 45) {
+        for (let i = 0; i < parts.length - 1; i++) {
+          const a = parts[i];
+          const b = parts[i + 1];
+          const rowH = Math.min(a.rowH || defaultRowH, b.rowH || defaultRowH);
+          const gapY =
+            typeof b.y === 'number' && typeof a.lastY === 'number' ? b.y - a.lastY : 0;
+          const hGap =
+            typeof a.lastRight === 'number' &&
+            typeof a.lastMinX === 'number' &&
+            typeof b.right === 'number' &&
+            typeof b.x === 'number'
+              ? Math.max(b.x - a.lastRight, a.lastMinX - b.right)
+              : -1;
+          const dcx =
+            typeof a.cx === 'number' && typeof b.cx === 'number' ? Math.abs(a.cx - b.cx) : 0;
+
+          if (gapY >= rowH * 1.6 || hGap >= 4 || dcx >= 22) {
+            isMultiSpeaker = true;
+            break;
+          }
+        }
+      }
+    }
+
+    return { parts, isMultiSpeaker };
+  }
+
+  // 롤업(Roll-up) CC 자막에서 이미 끝난 직전 대사가 윗줄에 중복 누적된 부분 제거
+  function deduplicateRollUpCues(cues) {
     if (cues.length <= 1) return cues;
+    const SENTENCE_END_RE = /[.?!…"'”’\]\)♪—-]\s*$/;
+    let prevRawLines = cues[0].text.split('\n');
+    let prevRawEnd = cues[0].end;
+
+    for (let i = 1; i < cues.length; i++) {
+      const curr = cues[i];
+      const currRawLines = curr.text.split('\n');
+      const gap = curr.start - prevRawEnd;
+
+      if (!curr.isMultiSpeaker && gap <= 0.15 && currRawLines.length > 1 && prevRawLines.length > 0) {
+        const maxK = Math.min(prevRawLines.length, currRawLines.length - 1);
+        let matchK = 0;
+
+        for (let k = maxK; k >= 1; k--) {
+          let allMatch = true;
+          for (let j = 0; j < k; j++) {
+            if (prevRawLines[prevRawLines.length - k + j] !== currRawLines[j]) {
+              allMatch = false;
+              break;
+            }
+          }
+          if (allMatch) {
+            matchK = k;
+            break;
+          }
+        }
+
+        if (matchK > 0) {
+          const lastMatchedLine = currRawLines[matchK - 1];
+          const firstNewLine = currRawLines[matchK];
+          const isSentenceBoundary =
+            SENTENCE_END_RE.test(lastMatchedLine) || /^[-–—]\s*/.test(firstNewLine);
+          const isSafeRollUp =
+            matchK >= 2 || lastMatchedLine.length >= 6 || Math.abs(gap) <= 0.05;
+
+          if (isSentenceBoundary && isSafeRollUp) {
+            const stripped = currRawLines.slice(matchK).join('\n').trim();
+            if (stripped) {
+              curr.text = stripped;
+              curr.parts = null;
+              curr.sentenceParts = null;
+              curr.isMultiSpeaker = false;
+            }
+          }
+        }
+      }
+
+      prevRawLines = currRawLines;
+      prevRawEnd = curr.end;
+    }
+
+    return cues;
+  }
+
+  // 동시 시작 자막은 화자별 클러스터링 후 위→아래 정렬하여 병합
+  function normalizeCues(cues) {
+    if (cues.length <= 1) {
+      return cues.map(({ start, end, text, x, y, w, h }) => ({
+        start,
+        end,
+        text,
+        x: x ?? null,
+        y: y ?? null,
+        w: w ?? null,
+        h: h ?? null,
+        parts: null,
+        sentenceParts: null,
+        isMultiSpeaker: false
+      }));
+    }
+
     cues.sort(
       (a, b) =>
         a.start - b.start ||
         (a.y ?? 999) - (b.y ?? 999) ||
+        (a.x ?? 999) - (b.x ?? 999) ||
         (a.order ?? 0) - (b.order ?? 0)
     );
 
     const groups = [];
     for (const cue of cues) {
       const lastGroup = groups[groups.length - 1];
-      if (lastGroup && Math.abs(cue.start - lastGroup[0].start) < 0.05) {
+      const startDiff = lastGroup ? Math.abs(cue.start - lastGroup[0].start) : Infinity;
+      const sameEndNearStart =
+        lastGroup &&
+        startDiff < 0.15 &&
+        Math.abs(cue.end - lastGroup[0].end) < 0.15;
+
+      if (lastGroup && (startDiff < 0.05 || sameEndNearStart)) {
         lastGroup.push(cue);
       } else {
         groups.push([cue]);
@@ -89,48 +507,81 @@
 
     const merged = groups.map((group) => {
       if (group.length === 1) {
-        const { start, end, text, y } = group[0];
-        return { start, end, text, y: y ?? null };
+        const { start, end, text, x, y, w, h } = group[0];
+        return {
+          start,
+          end,
+          text,
+          x: x ?? null,
+          y: y ?? null,
+          w: w ?? null,
+          h: h ?? null,
+          parts: null,
+          sentenceParts: null,
+          isMultiSpeaker: false
+        };
       }
 
-      group.sort(
-        (a, b) =>
-          (a.y ?? 999) - (b.y ?? 999) ||
-          (a.order ?? 0) - (b.order ?? 0)
-      );
-
-      const texts = [];
       let minStart = group[0].start;
       let maxEnd = group[0].end;
+      let minX = null;
       let minY = null;
+      let maxW = null;
+      let minH = null;
       for (const item of group) {
-        if (!texts.includes(item.text)) texts.push(item.text);
         if (item.start < minStart) minStart = item.start;
         if (item.end > maxEnd) maxEnd = item.end;
-        if (item.y !== null && item.y !== undefined && (minY === null || item.y < minY)) {
-          minY = item.y;
-        }
+        if (typeof item.x === 'number' && (minX === null || item.x < minX)) minX = item.x;
+        if (typeof item.y === 'number' && (minY === null || item.y < minY)) minY = item.y;
+        if (typeof item.w === 'number' && (maxW === null || item.w > maxW)) maxW = item.w;
+        if (typeof item.h === 'number' && (minH === null || item.h < minH)) minH = item.h;
       }
-      return { start: minStart, end: maxEnd, text: texts.join('\n'), y: minY };
+
+      const { parts, isMultiSpeaker } = clusterSpeakerGroup(group);
+
+      if (isMultiSpeaker && parts.length >= 2) {
+        return {
+          start: minStart,
+          end: maxEnd,
+          text: formatSpeakerParts(parts),
+          x: minX,
+          y: minY,
+          w: maxW,
+          h: minH,
+          parts,
+          sentenceParts: null,
+          isMultiSpeaker: true
+        };
+      }
+
+      const texts = [];
+      for (const p of parts) {
+        if (!texts.includes(p.text)) texts.push(p.text);
+      }
+      return {
+        start: minStart,
+        end: maxEnd,
+        text: texts.join('\n'),
+        x: minX,
+        y: minY,
+        w: maxW,
+        h: minH,
+        parts: null,
+        sentenceParts: buildSentenceParts(group),
+        isMultiSpeaker: false
+      };
     });
+
+    deduplicateRollUpCues(merged);
 
     for (let i = 0; i < merged.length - 1; i++) {
       const curr = merged[i];
       const next = merged[i + 1];
       if (curr.end > next.start - 0.01) {
-        // 다음 자막 시작 시점을 침범하지 않도록 안전하게 절단
         curr.end = Math.max(curr.start + 0.02, Math.min(curr.end, next.start - 0.01));
       }
     }
     return merged;
-  }
-
-  function cleanSubtitleText(raw) {
-    return (raw || '')
-      .split('\n')
-      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
-      .filter(Boolean)
-      .join('\n');
   }
 
   function parseTTML(xmlText) {
@@ -143,38 +594,72 @@
 
       const ttEl = doc.querySelector('tt');
       const tickRateAttr =
-        ttEl?.getAttribute('ttp:tickRate') || ttEl?.getAttribute('tickRate');
+        ttEl?.getAttribute('ttp:tickRate') ||
+        ttEl?.getAttribute('tickRate') ||
+        ttEl?.getAttributeNS?.('http://www.w3.org/ns/ttml#parameter', 'tickRate');
       const tickRate = parseInt(tickRateAttr, 10) || 10000000;
 
       const frameRateAttr =
-        ttEl?.getAttribute('ttp:frameRate') || ttEl?.getAttribute('frameRate');
+        ttEl?.getAttribute('ttp:frameRate') ||
+        ttEl?.getAttribute('frameRate') ||
+        ttEl?.getAttributeNS?.('http://www.w3.org/ns/ttml#parameter', 'frameRate');
       const frameRate = parseFloat(frameRateAttr) || 24;
 
-      // tts:origin="X% Y%"에서 세로 위치(Y) 추출
-      const parseOriginY = (originStr) => {
-        if (!originStr) return null;
-        const parts = originStr.trim().split(/\s+/);
-        const yVal = parseFloat(parts[1]);
-        return Number.isFinite(yVal) ? yVal : null;
+      const parsePair = (str) => {
+        if (!str) return null;
+        const parts = str.trim().split(/\s+/);
+        if (parts.length < 2) return null;
+        const a = parseFloat(parts[0]);
+        const b = parseFloat(parts[1]);
+        if (!Number.isFinite(a) && !Number.isFinite(b)) return null;
+        return [Number.isFinite(a) ? a : null, Number.isFinite(b) ? b : null];
       };
 
-      const styleYMap = {};
+      const readBoxFromEl = (el) => {
+        const orig = parsePair(el.getAttribute('tts:origin') || el.getAttribute('origin'));
+        const ext = parsePair(el.getAttribute('tts:extent') || el.getAttribute('extent'));
+        if (!orig && !ext) return null;
+        return {
+          x: orig ? orig[0] : null,
+          y: orig ? orig[1] : null,
+          w: ext ? ext[0] : null,
+          h: ext ? ext[1] : null
+        };
+      };
+
+      const mergeBoxes = (primary, fallback) => {
+        if (!primary) return fallback || null;
+        if (!fallback) return primary;
+        return {
+          x: primary.x ?? fallback.x,
+          y: primary.y ?? fallback.y,
+          w: primary.w ?? fallback.w,
+          h: primary.h ?? fallback.h
+        };
+      };
+
+      const styleBoxMap = {};
       doc.querySelectorAll('style').forEach((s) => {
         const id = s.getAttribute('xml:id') || s.getAttribute('id');
-        const y = parseOriginY(s.getAttribute('tts:origin') || s.getAttribute('origin'));
-        if (id && y !== null) styleYMap[id] = y;
+        const box = readBoxFromEl(s);
+        if (id && box) styleBoxMap[id] = box;
       });
 
-      const regionYMap = {};
+      const lookupStyleBox = (styleAttr) => {
+        if (!styleAttr) return null;
+        let acc = null;
+        for (const id of styleAttr.trim().split(/\s+/)) {
+          if (styleBoxMap[id]) acc = mergeBoxes(acc, styleBoxMap[id]);
+        }
+        return acc;
+      };
+
+      const regionBoxMap = {};
       doc.querySelectorAll('region').forEach((r) => {
         const id = r.getAttribute('xml:id') || r.getAttribute('id');
         if (!id) return;
-        let y = parseOriginY(r.getAttribute('tts:origin') || r.getAttribute('origin'));
-        if (y === null) {
-          const styleRef = r.getAttribute('style');
-          if (styleRef && styleYMap[styleRef] !== undefined) y = styleYMap[styleRef];
-        }
-        if (y !== null) regionYMap[id] = y;
+        const box = mergeBoxes(readBoxFromEl(r), lookupStyleBox(r.getAttribute('style')));
+        if (box) regionBoxMap[id] = box;
       });
 
       const parseTime = (val) => {
@@ -204,25 +689,115 @@
         return parseFloat(v);
       };
 
-      pNodes.forEach((p, idx) => {
-        const start = parseTime(p.getAttribute('begin'));
-        let end = parseTime(p.getAttribute('end'));
-        if (!Number.isFinite(end)) {
+      const BR_SENTINEL = '\uE000';
+      const normalizeXmlText = (raw) =>
+        (raw || '')
+          .replace(/\s+/g, ' ')
+          .split(BR_SENTINEL)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .join('\n');
+
+      const extractNodeText = (node) => {
+        const clone = node.cloneNode(true);
+        clone.querySelectorAll?.('br').forEach((br) => br.replaceWith(BR_SENTINEL));
+        return normalizeXmlText(clone.textContent);
+      };
+
+      let orderSeq = 0;
+
+      pNodes.forEach((p) => {
+        const pStart = parseTime(p.getAttribute('begin'));
+        let pEnd = parseTime(p.getAttribute('end'));
+        if (!Number.isFinite(pEnd)) {
           const dur = parseTime(p.getAttribute('dur'));
-          if (Number.isFinite(start) && Number.isFinite(dur)) end = start + dur;
+          if (Number.isFinite(pStart) && Number.isFinite(dur)) pEnd = pStart + dur;
         }
-        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
+        if (!Number.isFinite(pStart) || !Number.isFinite(pEnd) || pEnd <= pStart) return;
 
-        let y = parseOriginY(p.getAttribute('tts:origin') || p.getAttribute('origin'));
-        if (y === null) {
-          const regionId = p.getAttribute('region');
-          if (regionId && regionYMap[regionId] !== undefined) y = regionYMap[regionId];
+        const regionId = p.getAttribute('region') || p.parentElement?.getAttribute?.('region');
+        const box = mergeBoxes(
+          mergeBoxes(readBoxFromEl(p), regionId ? regionBoxMap[regionId] : null),
+          lookupStyleBox(p.getAttribute('style'))
+        );
+        const x = box ? box.x : null;
+        const y = box ? box.y : null;
+        const w = box ? box.w : null;
+        const h = box ? box.h : null;
+
+        const timedSpans = Array.from(p.querySelectorAll('span')).filter((s) =>
+          s.hasAttribute('begin')
+        );
+
+        if (timedSpans.length > 0) {
+          const segments = [];
+          let buf = '';
+          let segStart = pStart;
+
+          const flushBuf = (endTime) => {
+            const txt = normalizeXmlText(buf);
+            if (txt && endTime > segStart) {
+              segments.push({ start: segStart, end: endTime, text: txt });
+            }
+            buf = '';
+          };
+
+          const resolveSpanTime = (raw) => {
+            if (!Number.isFinite(raw)) return NaN;
+            return raw < pStart && pStart + raw <= pEnd + 0.5 ? pStart + raw : raw;
+          };
+
+          Array.from(p.childNodes).forEach((child) => {
+            if (child.nodeType === 3) {
+              buf += child.textContent || '';
+            } else if (child.nodeType === 1) {
+              const tag = child.localName || child.nodeName.toLowerCase();
+              if (tag === 'br') {
+                buf += BR_SENTINEL;
+              } else if (tag === 'span' && child.hasAttribute('begin')) {
+                const sStart = resolveSpanTime(parseTime(child.getAttribute('begin')));
+                let sEnd = resolveSpanTime(parseTime(child.getAttribute('end')));
+                if (!Number.isFinite(sEnd)) {
+                  const sDur = parseTime(child.getAttribute('dur'));
+                  if (Number.isFinite(sStart) && Number.isFinite(sDur)) sEnd = sStart + sDur;
+                }
+                const validStart = Number.isFinite(sStart) ? sStart : segStart;
+                if (validStart > segStart + 0.05) {
+                  flushBuf(validStart);
+                }
+                const spanText = extractNodeText(child);
+                if (spanText) {
+                  segments.push({
+                    start: validStart,
+                    end: Number.isFinite(sEnd) ? sEnd : pEnd,
+                    text: spanText
+                  });
+                }
+                segStart = validStart;
+              } else {
+                buf += extractNodeText(child).replace(/\n/g, BR_SENTINEL);
+              }
+            }
+          });
+          flushBuf(pEnd);
+
+          if (segments.length > 0) {
+            segments.forEach((seg, sIdx) => {
+              const nextSeg = segments[sIdx + 1];
+              const segEnd =
+                nextSeg && nextSeg.start > seg.start + 0.05
+                  ? Math.min(seg.end, nextSeg.start)
+                  : seg.end;
+              if (segEnd > seg.start) {
+                cues.push({ start: seg.start, end: segEnd, text: seg.text, x, y, w, h, order: orderSeq++ });
+              }
+            });
+            return;
+          }
         }
 
-        const clone = p.cloneNode(true);
-        clone.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
-        const text = cleanSubtitleText(clone.textContent);
-        if (text) cues.push({ start, end, text, y, order: idx });
+        const text = extractNodeText(p);
+        if (text) cues.push({ start: pStart, end: pEnd, text, x, y, w, h, order: orderSeq++ });
       });
     } catch (e) {}
     return normalizeCues(cues);
@@ -239,7 +814,8 @@
       const timeLineIdx = lines.findIndex((l) => timeRegex.test(l));
       if (timeLineIdx === -1) continue;
 
-      const m = lines[timeLineIdx].match(timeRegex);
+      const timeLine = lines[timeLineIdx];
+      const m = timeLine.match(timeRegex);
       const start =
         (m[1] ? parseInt(m[1], 10) : 0) * 3600 +
         parseInt(m[2], 10) * 60 +
@@ -250,6 +826,14 @@
         parseInt(m[6], 10) * 60 +
         parseInt(m[7], 10) +
         parseInt(m[8], 10) / 1000;
+
+      const posMatch = timeLine.match(/position:(\d+(?:\.\d+)?)%/i);
+      const lineMatch = timeLine.match(/line:(\d+(?:\.\d+)?)%/i);
+      const sizeMatch = timeLine.match(/size:(\d+(?:\.\d+)?)%/i);
+      const x = posMatch ? parseFloat(posMatch[1]) : null;
+      const y = lineMatch ? parseFloat(lineMatch[1]) : null;
+      const w = sizeMatch ? parseFloat(sizeMatch[1]) : null;
+
       const text = cleanSubtitleText(
         lines
           .slice(timeLineIdx + 1)
@@ -257,7 +841,7 @@
           .replace(/<[^>]+>/g, '')
       );
 
-      if (text && end > start) cues.push({ start, end, text, y: null });
+      if (text && end > start) cues.push({ start, end, text, x, y, w, h: null });
     }
     return normalizeCues(cues);
   }
@@ -266,14 +850,11 @@
     if (!buf || buf.byteLength < 50 || buf.byteLength > MAX_SUB_BYTES) return null;
     const bytes = new Uint8Array(buf, 0, Math.min(64, buf.byteLength));
     let i = 0;
-    // UTF-8 BOM 건너뛰기
     if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
-    // 앞 공백 건너뛰기
     while (i < bytes.length && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) {
       i++;
     }
     if (i >= bytes.length) return null;
-    // '<' (XML/TTML) 또는 'W' (WEBVTT)로 시작하는지 빠른 프리체크
     const first = bytes[i];
     if (first !== 0x3c && first !== 0x57) return null;
     try {
@@ -301,13 +882,13 @@
         ? langMatch[1]
         : getCurrentTrackLang() || `track_${Object.keys(bucket).length + 1}`;
 
-      // Forced Narrative(강제 자막) 등 소량 트랙이 기존 정상 본편 자막을 덮어쓰지 않도록 보호
       const existing = bucket[key];
       if (existing && existing.length >= 50 && cues.length < existing.length * 0.25) {
         return;
       }
 
       bucket[key] = cues;
+      getRawXmlBucket(vid)[key] = text;
       window.dispatchEvent(new CustomEvent('ntp-sub-captured', { detail: { vid, key, cues } }));
     }
   }
@@ -415,6 +996,8 @@
     let osdHideTimer = null;
     let lastSeekAt = 0;
     let cancelActiveSeek = null;
+    let lastMouseX = null;
+    let lastMouseY = null;
 
     // DOM 폴백 상태
     let domCurrentText = '';
@@ -659,7 +1242,7 @@
       return Math.min(200, Math.max(85, clearance));
     }
 
-    function syncNetflixStyleAndPosition(currentCue, force = false) {
+    function syncNetflixStyleAndPosition(positionCue, force = false) {
       const nowMs = Date.now();
       if (!force && nowMs - lastStyleSyncAt < 180) return;
       lastStyleSyncAt = nowMs;
@@ -674,7 +1257,6 @@
         return;
       }
 
-      // 1. 넷플릭스 원본 자막 글꼴·굵기 동기화
       const nfSpan = document.querySelector('.player-timedtext-text-container span');
       if (nfSpan) {
         const cs = getComputedStyle(nfSpan);
@@ -688,7 +1270,6 @@
         }
       }
 
-      // 2. 넷플릭스 자막 영역(.player-timedtext) 기준 좌표 계산
       const pt = document.querySelector('.player-timedtext');
       const ptRect = pt ? pt.getBoundingClientRect() : null;
       const hasValidRect = ptRect && ptRect.width > 100 && ptRect.height > 100;
@@ -702,8 +1283,11 @@
       subWrapper.style.setProperty('--ntp-sub-left', `${frameCenterX}px`);
       subWrapper.style.setProperty('--ntp-sub-max-width', `${Math.round(frameWidth * 0.85)}px`);
 
-      // 3. 상단 자막(y < 40%)이면 상단에, 일반 자막이면 사용자 여백 + OSD 회피 반영
-      const cueY = currentCue && typeof currentCue.y === 'number' ? currentCue.y : null;
+      const cueY =
+        positionCue && !positionCue.isMultiSpeaker && typeof positionCue.y === 'number'
+          ? positionCue.y
+          : null;
+
       if (cueY !== null && cueY < 40) {
         const topPx = frameTop + frameHeight * (Math.max(5, cueY) / 100);
         subWrapper.style.setProperty('--ntp-sub-top', `${Math.round(topPx)}px`);
@@ -789,7 +1373,8 @@
     function scheduleIdle() {
       clearTimeout(idleTimer);
       const v = document.querySelector('video');
-      if (menu.classList.contains('open') || (v && v.paused)) {
+      const isGenuinePause = v && v.paused && !isRewinding && Date.now() - lastSeekAt >= 800;
+      if (menu.classList.contains('open') || isGenuinePause) {
         idleTimer = setTimeout(scheduleIdle, 1000);
         return;
       }
@@ -809,15 +1394,160 @@
       el.addEventListener('dblclick', (e) => e.stopPropagation());
     });
 
-    // ---------- 기준 자막(Anchor) 결정 및 정밀 매칭 ----------
+    // ---------- 기준 자막(Anchor) 결정 및 실제 겹침 기반 분할·이월 ----------
     function getOverlap(aStart, aEnd, bStart, bEnd) {
       return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
     }
 
-    // 상대 자막이 현재 대사 소속인지 판별 (이전/다음 대사와 더 많이 겹치면 제외하여 미리 보임 차단)
+    // 상대 자막(C)이 실제로 걸쳐 있는 기준 자막(anchor) 목록 계산
+    function getSpannedAnchorIndices(companionCue, anchorCues, hintIdx) {
+      const startIdx = Math.max(0, hintIdx - 4);
+      const endIdx = Math.min(anchorCues.length - 1, hintIdx + 4);
+      const cDur = Math.max(0.05, companionCue.end - companionCue.start);
+
+      const spanned = [];
+      let bestIdx = -1;
+      let bestOverlap = 0;
+
+      for (let i = startIdx; i <= endIdx; i++) {
+        const a = anchorCues[i];
+        if (a.end <= companionCue.start) continue;
+        if (a.start >= companionCue.end) break;
+
+        const ov = getOverlap(a.start, a.end, companionCue.start, companionCue.end);
+        if (ov <= 0) continue;
+
+        if (ov > bestOverlap) {
+          bestOverlap = ov;
+          bestIdx = i;
+        }
+
+        const aDur = Math.max(0.05, a.end - a.start);
+        const significantAnchorShare = ov / aDur >= 0.3 && ov / cDur >= 0.15;
+        const significantDurationShare = ov >= 0.5 && ov / cDur >= 0.2;
+
+        if (significantAnchorShare || significantDurationShare) {
+          spanned.push(i);
+        }
+      }
+
+      if (spanned.length === 0 && bestIdx !== -1 && bestOverlap >= 0.15) {
+        spanned.push(bestIdx);
+      }
+
+      return spanned;
+    }
+
+    // 다중 화자(isMultiSpeaker) 또는 세로 누적 2문장(sentenceParts) 자막의 분할/이월 역할 결정
+    function getCueSplitRole(companionCue, anchorCues, anchorIdx) {
+      const isMulti =
+        companionCue.isMultiSpeaker && companionCue.parts && companionCue.parts.length >= 2;
+      const isStackedSentences =
+        !isMulti && companionCue.sentenceParts && companionCue.sentenceParts.length >= 2;
+
+      if (!isMulti && !isStackedSentences) return null;
+
+      const spanned = getSpannedAnchorIndices(companionCue, anchorCues, anchorIdx);
+      if (spanned.length === 0) return null;
+
+      // 1) 다중 화자 CC 자막
+      if (isMulti) {
+        const parts = companionCue.parts;
+
+        // 1개 한국어 대사에만 걸쳐 있으면 다음 대사로 이월하지 않고 해당 대사에 함께 출력
+        if (spanned.length === 1) {
+          return anchorIdx === spanned[0] ? { action: 'full' } : { action: 'skip' };
+        }
+
+        // 2개 이상 한국어 대사에 걸쳐 있으면 순서대로 1:1 분할·이월
+        const pos = spanned.indexOf(anchorIdx);
+        if (pos === -1 || pos >= parts.length) return { action: 'skip' };
+
+        if (pos === 0) {
+          return {
+            action: 'part',
+            text: parts[0].text,
+            isLastPart: false
+          };
+        }
+
+        const isLastSpanned = pos === spanned.length - 1;
+        if (isLastSpanned && parts.length > spanned.length) {
+          const rem = parts.slice(pos);
+          return {
+            action: 'carry',
+            text: rem.length === 1 ? rem[0].text : formatSpeakerParts(rem),
+            isLastPart: true
+          };
+        }
+
+        return {
+          action: 'carry',
+          text: parts[pos].text,
+          isLastPart: isLastSpanned || pos === parts.length - 1
+        };
+      }
+
+      // 2) 같은 가로 위치에 쌓인 2문장 자막(예: YES, SIR. / DAMN IT.):
+      //    '-' 없는 한국어 큐 개수와 문장 개수가 정확히 일치할 때만 1:1 분할
+      const sParts = companionCue.sentenceParts;
+      if (spanned.length !== sParts.length) return null;
+      if (spanned.some((idx) => isDialogueCueText(anchorCues[idx].text))) return null;
+
+      const pos = spanned.indexOf(anchorIdx);
+      if (pos === -1) return { action: 'skip' };
+
+      if (pos === 0) {
+        return {
+          action: 'part',
+          text: sParts[0].text,
+          isLastPart: false
+        };
+      }
+
+      return {
+        action: 'carry',
+        text: sParts[pos].text,
+        isLastPart: pos === sParts.length - 1
+      };
+    }
+
+    function getSplitTextForMultiSpeakerAnchor(anchorCue, companionCues, effTime) {
+      if (!anchorCue || !anchorCue.isMultiSpeaker || !anchorCue.parts || anchorCue.parts.length < 2) {
+        return anchorCue?.text || '';
+      }
+      if (!companionCues || companionCues.length === 0) return anchorCue.text;
+
+      const partCount = anchorCue.parts.length;
+      const subCompanions = [];
+      for (const c of companionCues) {
+        if (c.end <= anchorCue.start - 0.15) continue;
+        if (c.start >= anchorCue.end + 0.15) break;
+        const ov = getOverlap(anchorCue.start, anchorCue.end, c.start, c.end);
+        if (ov <= 0) continue;
+        const cDur = Math.max(0.05, c.end - c.start);
+        const mid = (c.start + c.end) / 2;
+        if ((mid >= anchorCue.start - 0.15 && mid <= anchorCue.end + 0.15) || ov / cDur >= 0.5) {
+          subCompanions.push(c);
+        }
+      }
+
+      if (subCompanions.length !== partCount) return anchorCue.text;
+      if (subCompanions.some((c) => isDialogueCueText(c.text))) return anchorCue.text;
+
+      for (let i = subCompanions.length - 1; i >= 0; i--) {
+        if (effTime >= subCompanions[i].start) {
+          return anchorCue.parts[i].text;
+        }
+      }
+      return anchorCue.parts[0].text;
+    }
+
     function isCompanionOwnedByAnchor(t, anchorCue, prevAnchorCue, nextAnchorCue) {
       const currOverlap = getOverlap(anchorCue.start, anchorCue.end, t.start, t.end);
       if (currOverlap <= 0) return false;
+
+      const tDur = Math.max(0.05, t.end - t.start);
 
       if (nextAnchorCue) {
         const nextOverlap = getOverlap(nextAnchorCue.start, nextAnchorCue.end, t.start, t.end);
@@ -829,10 +1559,18 @@
         if (prevOverlap > currOverlap) return false;
       }
 
+      if (t.start > anchorCue.start + 0.2 && t.end > anchorCue.end + 0.05) {
+        if (currOverlap / tDur < 0.5) return false;
+        if (t.start >= anchorCue.end - 0.25 && currOverlap / tDur < 0.65) return false;
+      }
+
+      if (t.start < anchorCue.start - 0.15 && t.end - anchorCue.start <= 0.25 && currOverlap / tDur < 0.4) {
+        return false;
+      }
+
       return true;
     }
 
-    // 한국어 자막의 개수가 영어 자막보다 적으면 한국어를 반복/탐색 기준으로 사용
     function getAnchorInfo() {
       const pCues = getCuesForLang(settings.primaryLang);
       const sCues = getCuesForLang(settings.secondaryLang);
@@ -879,52 +1617,126 @@
       };
     }
 
-    // 기준 자막이 상대 자막보다 먼저 끝날 때, 현재 대사 소속의 상대 자막 끝까지만 연장
-    function getEffectiveEnd(anchorCue, prevAnchorCue, nextAnchorCue, companionCues) {
+    function getEffectiveEnd(anchorCues, anchorIdx, companionCues) {
+      const anchorCue = anchorCues[anchorIdx];
+      const prevAnchorCue = anchorIdx > 0 ? anchorCues[anchorIdx - 1] : null;
+      const nextAnchorCue = anchorCues[anchorIdx + 1] || null;
+
       let end = anchorCue.end;
-      const limit = nextAnchorCue ? nextAnchorCue.start - 0.02 : anchorCue.end + 2.5;
+      let limit = nextAnchorCue ? nextAnchorCue.start - 0.02 : anchorCue.end + 2.5;
 
       if (companionCues && companionCues.length > 0) {
         for (const t of companionCues) {
           if (t.end <= anchorCue.start) continue;
-          if (t.start >= anchorCue.end) break;
-          if (!isCompanionOwnedByAnchor(t, anchorCue, prevAnchorCue, nextAnchorCue)) continue;
-          if (t.end > end) {
-            end = Math.min(t.end, limit);
+          if (t.start >= limit) break;
+
+          const role = getCueSplitRole(t, anchorCues, anchorIdx);
+          if (role) {
+            if (role.action === 'skip') continue;
+            if ((role.action === 'part' || role.action === 'carry') && !role.isLastPart) {
+              continue;
+            }
+            if (t.end > end) {
+              end = Math.min(t.end, limit);
+            }
+            continue;
+          }
+
+          if (isCompanionOwnedByAnchor(t, anchorCue, prevAnchorCue, nextAnchorCue)) {
+            if (t.end > end) {
+              end = Math.min(t.end, limit);
+            }
+          } else if (t.start > anchorCue.start + 0.2 && t.start < limit) {
+            limit = Math.min(limit, Math.max(anchorCue.end, t.start - 0.02));
+            end = Math.min(end, limit);
+            break;
           }
         }
       }
       return Math.max(anchorCue.start + 0.04, Math.min(end, limit));
     }
 
-    // 현재 시점(effTime)에 현재 대사 소속으로 나와야 할 상대 언어 자막 1개 반환
-    function findMatchedCueAtTime(anchorCue, prevAnchorCue, nextAnchorCue, targetCues, effTime, effectiveEnd) {
+    function findMatchedCueAtTime(anchorCues, anchorIdx, targetCues, effTime, effectiveEnd) {
+      const anchorCue = anchorCues[anchorIdx];
       if (!anchorCue || targetCues.length === 0) return null;
+
+      const prevAnchorCue = anchorIdx > 0 ? anchorCues[anchorIdx - 1] : null;
+      const nextAnchorCue = anchorCues[anchorIdx + 1] || null;
       const cStart = anchorCue.start;
       const cEnd = Math.max(anchorCue.end, effectiveEnd ?? anchorCue.end);
 
-      // 현재 대사에 소속된 상대 자막만 필터링
       const owned = [];
+      let carryCue = null;
+
       for (const t of targetCues) {
         if (t.end <= cStart) continue;
         if (t.start >= cEnd) break;
+
+        const role = getCueSplitRole(t, anchorCues, anchorIdx);
+        if (role) {
+          if (role.action === 'skip') continue;
+          if (role.action === 'full') {
+            owned.push(t);
+          } else if (role.action === 'part') {
+            owned.push({ ...t, text: role.text });
+          } else if (role.action === 'carry' && !carryCue) {
+            carryCue = { ...t, text: role.text };
+          }
+          continue;
+        }
+
         if (isCompanionOwnedByAnchor(t, anchorCue, prevAnchorCue, nextAnchorCue)) {
           owned.push(t);
         }
       }
 
+      if (carryCue && owned.length === 0) {
+        return carryCue;
+      }
+
+      if (carryCue && owned.length > 0) {
+        const firstNew = owned[0];
+        const carryLeadTime = firstNew.start - anchorCue.start;
+
+        // 다음 대사 초반에 이월 자막이 단독으로 나올 시간이 있으면 그대로 보여준 뒤 후속 대사로 자연 전환
+        if (effTime < firstNew.start && carryLeadTime > 0.15) {
+          return carryCue;
+        }
+
+        let matched = owned.find((t) => effTime >= t.start && effTime < t.end) || null;
+        if (!matched) {
+          for (let i = owned.length - 1; i >= 0; i--) {
+            if (effTime >= owned[i].start) {
+              matched = owned[i];
+              break;
+            }
+          }
+        }
+        if (!matched && effTime >= anchorCue.start && firstNew.start - effTime <= 0.35) {
+          matched = firstNew;
+        }
+        if (!matched) return carryCue;
+
+        // 단독 노출 시간이 너무 짧았던 경우(0.35초 미만)에만 첫 후속 자막 위에 합쳐 표시
+        if (matched === firstNew && carryLeadTime < 0.35) {
+          const normCarry = carryCue.text.trim().toUpperCase();
+          const normMatched = matched.text.trim().toUpperCase();
+          if (normCarry && !normMatched.includes(normCarry)) {
+            return { ...matched, text: `${carryCue.text}\n${matched.text}` };
+          }
+        }
+        return matched;
+      }
+
       if (owned.length === 0) return null;
 
-      // 1. 현재 시점에 실제로 활성화된 자막 최우선
       const live = owned.find((t) => effTime >= t.start && effTime < t.end);
       if (live) return live;
 
-      // 2. 같은 대사 내 여러 분할 자막이 있을 때: 이미 시작된 가장 최근 자막 유지
       for (let i = owned.length - 1; i >= 0; i--) {
         if (effTime >= owned[i].start) return owned[i];
       }
 
-      // 3. 첫 번째 상대 자막이 기준 자막보다 아주 약간 늦게 시작하는 경우(0.35초 이내)만 동기화 표시
       if (effTime >= anchorCue.start && owned[0].start - effTime <= 0.35) {
         return owned[0];
       }
@@ -961,8 +1773,6 @@
       const currentCue =
         info.anchorCues.length > 0 && activeCueIndex !== -1 ? info.anchorCues[activeCueIndex] : null;
 
-      syncNetflixStyleAndPosition(currentCue);
-
       const showPrimary = mode === 'primary' || mode === 'dual';
       let showSecondary = mode === 'secondary' || mode === 'dual';
       if (sameLang(settings.primaryLang, settings.secondaryLang) && mode === 'dual') {
@@ -971,42 +1781,40 @@
 
       let primaryText = '';
       let secondaryText = '';
+      let positionCue = currentCue;
 
       if (info.anchorCues.length > 0) {
         if (currentCue) {
-          const prevCue = activeCueIndex > 0 ? info.anchorCues[activeCueIndex - 1] : null;
-          const nextCue = info.anchorCues[activeCueIndex + 1] || null;
           const companionCues = info.anchorRole === 'primary' ? info.secondaryCues : info.primaryCues;
-          const effEnd = getEffectiveEnd(currentCue, prevCue, nextCue, companionCues);
+          const effEnd = getEffectiveEnd(info.anchorCues, activeCueIndex, companionCues);
 
-          // 핵심: 대사 앞 여유 시간(leadPadding) 중에는 아직 대사가 시작되지 않았으므로 자막 미리 표시 차단
-          // (단, 일시정지 상태로 사용자가 대사를 확인 중일 때는 예외 허용)
           const hasStarted = isPaused || effTime >= currentCue.start - 0.015;
-          const notEnded = effTime <= effEnd + 0.02;
+          const notEnded = effTime <= effEnd + 0.01;
 
           if (hasStarted && notEnded) {
+            const evalTime = Math.max(effTime, currentCue.start);
+
             if (info.anchorRole === 'primary') {
-              primaryText = currentCue.text;
-              if (showSecondary) {
-                const matched = findMatchedCueAtTime(
-                  currentCue,
-                  prevCue,
-                  nextCue,
-                  info.secondaryCues,
-                  Math.max(effTime, currentCue.start),
-                  effEnd
-                );
-                if (matched) secondaryText = matched.text;
+              primaryText = getSplitTextForMultiSpeakerAnchor(currentCue, info.secondaryCues, evalTime);
+              const matched = findMatchedCueAtTime(
+                info.anchorCues,
+                activeCueIndex,
+                info.secondaryCues,
+                evalTime,
+                effEnd
+              );
+              if (matched) {
+                if (showSecondary) secondaryText = matched.text;
+                if (!matched.isMultiSpeaker && currentCue.isMultiSpeaker) positionCue = matched;
               }
             } else {
-              secondaryText = currentCue.text;
+              secondaryText = getSplitTextForMultiSpeakerAnchor(currentCue, info.primaryCues, evalTime);
               if (showPrimary) {
                 const matched = findMatchedCueAtTime(
-                  currentCue,
-                  prevCue,
-                  nextCue,
+                  info.anchorCues,
+                  activeCueIndex,
                   info.primaryCues,
-                  Math.max(effTime, currentCue.start),
+                  evalTime,
                   effEnd
                 );
                 if (matched) primaryText = matched.text;
@@ -1018,11 +1826,13 @@
         primaryText = domCurrentText || '';
       }
 
+      syncNetflixStyleAndPosition(positionCue);
+
       const renderKey = `${showPrimary ? primaryText : ''}|${showSecondary ? secondaryText : ''}`;
       if (renderKey === lastRenderKey) return;
       lastRenderKey = renderKey;
 
-      syncNetflixStyleAndPosition(currentCue, true);
+      syncNetflixStyleAndPosition(positionCue, true);
 
       if (showPrimary && primaryText) {
         primarySubEl.textContent = primaryText;
@@ -1284,14 +2094,21 @@
       wakePanel();
     }
 
-    // ---------- 이동(seek) ----------
+    // ---------- 이동(seek) & OSD/패널 억제 ----------
     window.addEventListener(
       'mousemove',
-      () => {
+      (e) => {
         if (!location.pathname.startsWith('/watch')) return;
+        const moved =
+          lastMouseX === null ||
+          Math.abs(e.clientX - lastMouseX) + Math.abs(e.clientY - lastMouseY) >= 8;
+        if (!moved) return;
+        lastMouseX = e.clientX;
+        lastMouseY = e.clientY;
+
         wakePanel();
         if (!document.body.classList.contains('ntp-hide-osd')) return;
-        if (Date.now() - lastSeekAt > 300) {
+        if (!isRewinding && Date.now() - lastSeekAt > 350) {
           clearTimeout(osdHideTimer);
           document.body.classList.remove('ntp-hide-osd');
         }
@@ -1349,9 +2166,10 @@
           updateUI();
         }, 60);
 
+        clearTimeout(osdHideTimer);
         osdHideTimer = setTimeout(() => {
           document.body.classList.remove('ntp-hide-osd');
-        }, 4500);
+        }, 6500);
       };
 
       const onSeeking = () => {
@@ -1359,7 +2177,6 @@
       };
 
       const onSeeked = () => {
-        // 실제 탐색 완료 후 목표와 근접했을 때만 완료 (짧은 대사 조기 종료 방지)
         if (Math.abs(video.currentTime - safeTarget) < 0.8 || sawSeekStart) {
           finishSeek();
         }
@@ -1387,7 +2204,6 @@
     }
 
     // ---------- 대사 이동 ----------
-    // 직전 대사와의 간격이 좁을 때 직전 대사 구간을 과도하게 침범하지 않도록 시작 시점 클램핑
     function getCueSeekTime(cues, idx) {
       const cue = cues[idx];
       if (!cue) return 0;
@@ -1446,7 +2262,6 @@
         } else if (kind === 'replay') {
           const idx = cur !== -1 ? cur : findLastEndedIndex(anchorCues, now);
           if (idx < 0) return false;
-          // 2회차 중 R을 누르면 자막이 유지된 채로 다시 듣기
           const keepPhase = cur !== -1 && phase === 'PASS_2';
           jumpToCue(video, anchorCues, idx, keepPhase ? '↻ 2회차 다시 듣기' : '↻ 다시 듣기', keepPhase);
         } else {
@@ -1593,7 +2408,6 @@
         const t = e.target;
         if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
         if (!location.pathname.startsWith('/watch')) return;
-        // Shift+←/→는 넷플릭스 기본 10초 이동으로 통과
         if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
 
         const isBackslash = e.code === 'Backslash' || e.key === '\\' || e.key === '₩';
@@ -1676,19 +2490,28 @@
         preloadTimer = setTimeout(() => ensureTracksLoaded(false), 1000);
       }
 
-      renderCustomSubtitles(video.currentTime, video.paused);
-
       if (!video.dataset.ntpBound) {
         video.dataset.ntpBound = '1';
+        let pauseConfirmTimer = null;
+
         video.addEventListener('seeking', () => {
-          if (isRewinding || Date.now() - lastSeekAt < 450) return;
+          if (isRewinding || Date.now() - lastSeekAt < 700) return;
           resetState();
         });
-        // 일시정지 시 넷플릭스 기본 UI(OSD)가 가려지지 않도록 즉시 해제
+
         video.addEventListener('pause', () => {
-          clearTimeout(osdHideTimer);
-          document.body.classList.remove('ntp-hide-osd');
-          wakePanel();
+          if (isRewinding || Date.now() - lastSeekAt < 800) return;
+          clearTimeout(pauseConfirmTimer);
+          pauseConfirmTimer = setTimeout(() => {
+            if (!video.paused || isRewinding || Date.now() - lastSeekAt < 800) return;
+            clearTimeout(osdHideTimer);
+            document.body.classList.remove('ntp-hide-osd');
+            wakePanel();
+          }, 220);
+        });
+
+        video.addEventListener('play', () => {
+          clearTimeout(pauseConfirmTimer);
         });
       }
 
@@ -1702,7 +2525,6 @@
         if (anchorCues.length > 0) {
           const effectiveTime = now - settings.subSyncOffsetSec;
 
-          // 방금 끝낸 대사 구간을 완전히 지났으면 잠금 해제
           if (lastCompletedCueIndex !== -1) {
             const doneCue = anchorCues[lastCompletedCueIndex];
             if (!doneCue || effectiveTime >= doneCue.end + 0.02 || effectiveTime < doneCue.start - 0.5) {
@@ -1712,7 +2534,6 @@
 
           if (phase === 'PASS_1') {
             if (activeCueIndex === -1) {
-              // 실제 대사 시작 시점(c.start) 이후에만 진입하여 다음 대사 미리 보임 원천 차단
               const foundIdx = anchorCues.findIndex(
                 (c, i) =>
                   i !== lastCompletedCueIndex &&
@@ -1728,9 +2549,7 @@
               if (!cue) {
                 activeCueIndex = -1;
               } else {
-                const prevCue = activeCueIndex > 0 ? anchorCues[activeCueIndex - 1] : null;
-                const nextCue = anchorCues[activeCueIndex + 1] || null;
-                const endBoundary = getEffectiveEnd(cue, prevCue, nextCue, companionCues);
+                const endBoundary = getEffectiveEnd(anchorCues, activeCueIndex, companionCues);
 
                 if (effectiveTime >= endBoundary) {
                   phase = 'PASS_2';
@@ -1743,9 +2562,7 @@
             if (!cue) {
               resetState();
             } else {
-              const prevCue = activeCueIndex > 0 ? anchorCues[activeCueIndex - 1] : null;
-              const nextCue = anchorCues[activeCueIndex + 1] || null;
-              const hideBoundary = getEffectiveEnd(cue, prevCue, nextCue, companionCues) - 0.01;
+              const hideBoundary = getEffectiveEnd(anchorCues, activeCueIndex, companionCues) - 0.01;
 
               if (effectiveTime >= hideBoundary) {
                 lastCompletedCueIndex = activeCueIndex;
@@ -1800,6 +2617,8 @@
         }
       }
 
+      renderCustomSubtitles(video.currentTime, video.paused);
+
       requestAnimationFrame(tick);
     }
 
@@ -1816,7 +2635,6 @@
       }
     }
 
-    // 비시청 페이지에서는 500ms 저전력 감시, /watch 진입 시 60fps 루프 자동 시작
     setInterval(ensureWatchLoop, 500);
     window.addEventListener('popstate', ensureWatchLoop);
     ensureWatchLoop();

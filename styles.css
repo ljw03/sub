@@ -5,14 +5,26 @@ body.ntp-enabled .player-timedtext * {
   visibility: hidden !important;
 }
 
-/* 자동 되감기 및 이전 대사 이동 시 넷플릭스 기본 재생바(OSD) 강제 숨김 */
+/* 자동 되감기 및 대사 이동 시 넷플릭스 기본 재생바·버튼·배경 그라데이션(OSD) 강제 숨김 */
 body.ntp-hide-osd [data-uia="controls-standard"],
+body.ntp-hide-osd [data-uia*="control"],
 body.ntp-hide-osd [data-uia*="timeline"],
 body.ntp-hide-osd [data-uia*="scrubber"],
 body.ntp-hide-osd [data-uia="video-title"],
+body.ntp-hide-osd [data-uia*="video-title"],
 body.ntp-hide-osd [data-uia="back-to-browse"],
+body.ntp-hide-osd [data-uia*="nav-back"],
+body.ntp-hide-osd [data-uia*="report-a-problem"],
 body.ntp-hide-osd [class*="controls-container"],
 body.ntp-hide-osd [class*="PlayerControls"],
+body.ntp-hide-osd [class*="bottom-controls"],
+body.ntp-hide-osd [class*="top-controls"],
+body.ntp-hide-osd [class*="controls-overlay"],
+body.ntp-hide-osd [class*="watch-video--back"],
+body.ntp-hide-osd [class*="watch-video--flag"],
+body.ntp-hide-osd [class*="watch-video--evidence"],
+body.ntp-hide-osd .watch-video [class*="gradient"],
+body.ntp-hide-osd .watch-video [class*="scrim"],
 body.ntp-hide-osd .watch-video--back-container,
 body.ntp-hide-osd .watch-video--flag-container,
 body.ntp-hide-osd .passive-tooltip {
