@@ -74,8 +74,8 @@
 
     const merged = groups.map((group) => {
       if (group.length === 1) {
-        const { start, end, text } = group[0];
-        return { start, end, text };
+        const { start, end, text, y } = group[0];
+        return { start, end, text, y: y ?? null };
       }
 
       group.sort(
@@ -87,12 +87,16 @@
       const texts = [];
       let minStart = group[0].start;
       let maxEnd = group[0].end;
+      let minY = null;
       for (const item of group) {
         if (!texts.includes(item.text)) texts.push(item.text);
         if (item.start < minStart) minStart = item.start;
         if (item.end > maxEnd) maxEnd = item.end;
+        if (item.y !== null && item.y !== undefined && (minY === null || item.y < minY)) {
+          minY = item.y;
+        }
       }
-      return { start: minStart, end: maxEnd, text: texts.join('\n') };
+      return { start: minStart, end: maxEnd, text: texts.join('\n'), y: minY };
     });
 
     for (let i = 0; i < merged.length - 1; i++) {
@@ -213,7 +217,7 @@
         .replace(/<[^>]+>/g, '')
         .trim();
 
-      if (text && end > start) cues.push({ start, end, text });
+      if (text && end > start) cues.push({ start, end, text, y: null });
     }
     return normalizeCues(cues);
   }
@@ -298,7 +302,8 @@
       primaryFontSize: 26,
       secondaryFontSize: 22,
       subBottomPct: 9,
-      subBgOpacity: 0.72
+      subBgOpacity: 0.72,
+      followNetflixStyle: true
     };
 
     const VALID_MODES = new Set(['none', 'primary', 'secondary', 'dual']);
@@ -320,7 +325,8 @@
           primaryFontSize: clampNum(saved.primaryFontSize, 16, 48, defaultSettings.primaryFontSize),
           secondaryFontSize: clampNum(saved.secondaryFontSize, 14, 42, defaultSettings.secondaryFontSize),
           subBottomPct: clampNum(saved.subBottomPct, 3, 30, defaultSettings.subBottomPct),
-          subBgOpacity: clampNum(saved.subBgOpacity, 0, 1, defaultSettings.subBgOpacity)
+          subBgOpacity: clampNum(saved.subBgOpacity, 0, 1, defaultSettings.subBgOpacity),
+          followNetflixStyle: typeof saved.followNetflixStyle === 'boolean' ? saved.followNetflixStyle : defaultSettings.followNetflixStyle
         };
       }
     } catch (e) {}
@@ -435,6 +441,11 @@
       </div>
 
       <div class="ntp-section-divider">
+        <label class="ntp-menu-row" for="ntp-opt-follow-nf">
+          <span>넷플릭스 글꼴·위치 자동 반영</span>
+          <input type="checkbox" id="ntp-opt-follow-nf" ${settings.followNetflixStyle ? 'checked' : ''} />
+        </label>
+
         <div class="ntp-menu-col">
           <label class="ntp-menu-label" for="ntp-opt-p-size">
             <span>기본 자막 크기</span>
@@ -519,6 +530,7 @@
     const padValText = menu.querySelector('#ntp-pad-val');
     const syncInput = menu.querySelector('#ntp-opt-sync');
     const syncValText = menu.querySelector('#ntp-sync-val');
+    const followNfInput = menu.querySelector('#ntp-opt-follow-nf');
     const pSizeInput = menu.querySelector('#ntp-opt-p-size');
     const pSizeVal = menu.querySelector('#ntp-p-size-val');
     const sSizeInput = menu.querySelector('#ntp-opt-s-size');
@@ -535,6 +547,117 @@
       subWrapper.style.setProperty('--ntp-sub-bg-alpha', `${settings.subBgOpacity}`);
     }
     applySubStyle();
+
+    let cachedNfFontFamily = '';
+    let cachedNfFontWeight = '';
+    let cachedNfBaseBottomPct = null;
+    let lastStyleSyncAt = 0;
+
+    function isNetflixOsdVisible() {
+      if (document.body.classList.contains('ntp-hide-osd')) return false;
+      const ctrl = document.querySelector(
+        '[data-uia="controls-standard"], [class*="watch-video--bottom-controls-container"]'
+      );
+      if (!ctrl) return false;
+      const cs = getComputedStyle(ctrl);
+      if (cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return false;
+      return ctrl.getBoundingClientRect().height > 20;
+    }
+
+    function getNetflixOsdClearancePx(ptRect) {
+      if (!isNetflixOsdVisible()) return 0;
+      const bar = document.querySelector(
+        '[data-uia*="timeline"], [data-uia="controls-standard"], [class*="watch-video--bottom-controls-container"]'
+      );
+      if (!bar) return 0;
+      const r = bar.getBoundingClientRect();
+      if (r.height <= 0) return 0;
+      const clearance = ptRect.bottom - r.top + 16;
+      return Math.min(200, Math.max(85, clearance));
+    }
+
+    function syncNetflixStyleAndPosition(currentCue, force = false) {
+      const nowMs = Date.now();
+      if (!force && nowMs - lastStyleSyncAt < 150) return;
+      lastStyleSyncAt = nowMs;
+
+      if (!settings.followNetflixStyle) {
+        subWrapper.style.removeProperty('--ntp-font-family');
+        subWrapper.style.removeProperty('--ntp-font-weight');
+        subWrapper.style.setProperty('--ntp-sub-left', '50%');
+        subWrapper.style.setProperty('--ntp-sub-top', 'auto');
+        subWrapper.style.setProperty('--ntp-sub-bottom', `${settings.subBottomPct}%`);
+        subWrapper.style.setProperty('--ntp-sub-max-width', '82vw');
+        return;
+      }
+
+      // 1. 넷플릭스 원본 자막 글꼴·굵기 동기화
+      const nfSpan = document.querySelector('.player-timedtext-text-container span');
+      if (nfSpan) {
+        const cs = getComputedStyle(nfSpan);
+        if (cs.fontFamily && cs.fontFamily !== cachedNfFontFamily) {
+          cachedNfFontFamily = cs.fontFamily;
+          subWrapper.style.setProperty('--ntp-font-family', cachedNfFontFamily);
+        }
+        if (cs.fontWeight && cs.fontWeight !== cachedNfFontWeight) {
+          cachedNfFontWeight = cs.fontWeight;
+          subWrapper.style.setProperty('--ntp-font-weight', cachedNfFontWeight);
+        }
+      }
+
+      // 2. 넷플릭스 자막 영역(.player-timedtext) 기준 좌표 계산
+      const pt = document.querySelector('.player-timedtext');
+      const ptRect = pt ? pt.getBoundingClientRect() : null;
+      const hasValidRect = ptRect && ptRect.width > 100 && ptRect.height > 100;
+
+      const frameTop = hasValidRect ? ptRect.top : 0;
+      const frameBottom = hasValidRect ? ptRect.bottom : window.innerHeight;
+      const frameHeight = hasValidRect ? ptRect.height : window.innerHeight;
+      const frameCenterX = hasValidRect ? ptRect.left + ptRect.width / 2 : window.innerWidth / 2;
+      const frameWidth = hasValidRect ? ptRect.width : window.innerWidth;
+
+      subWrapper.style.setProperty('--ntp-sub-left', `${frameCenterX}px`);
+      subWrapper.style.setProperty('--ntp-sub-max-width', `${Math.round(frameWidth * 0.85)}px`);
+
+      // OSD가 닫혀 있을 때 넷플릭스 기본 하단 여백(%) 측정
+      const osdVisible = isNetflixOsdVisible();
+      if (!osdVisible && hasValidRect) {
+        const nfBox = document.querySelector('.player-timedtext-text-container');
+        if (nfBox) {
+          const bRect = nfBox.getBoundingClientRect();
+          if (bRect.height > 5 && bRect.top > frameTop + frameHeight * 0.5) {
+            const pct = ((frameBottom - bRect.bottom) / frameHeight) * 100;
+            if (pct >= 2 && pct <= 25) {
+              cachedNfBaseBottomPct = pct;
+            }
+          }
+        }
+      }
+
+      // 3. 상단 자막(y < 40%)이면 상단에, 일반 자막이면 하단(+OSD 회피)에 배치
+      const cueY = currentCue && typeof currentCue.y === 'number' ? currentCue.y : null;
+      if (cueY !== null && cueY < 40) {
+        const topPx = frameTop + frameHeight * (Math.max(5, cueY) / 100);
+        subWrapper.style.setProperty('--ntp-sub-top', `${Math.round(topPx)}px`);
+        subWrapper.style.setProperty('--ntp-sub-bottom', 'auto');
+      } else {
+        const basePct = cachedNfBaseBottomPct ?? settings.subBottomPct;
+        const baseFromFrameBottom = frameHeight * (basePct / 100);
+        const osdClearance = hasValidRect ? getNetflixOsdClearancePx(ptRect) : 0;
+        const fromViewportBottom =
+          (window.innerHeight - frameBottom) + Math.max(baseFromFrameBottom, osdClearance);
+
+        subWrapper.style.setProperty('--ntp-sub-top', 'auto');
+        subWrapper.style.setProperty('--ntp-sub-bottom', `${Math.round(fromViewportBottom)}px`);
+      }
+    }
+
+    followNfInput.addEventListener('change', (e) => {
+      settings.followNetflixStyle = e.target.checked;
+      saveSettings();
+      syncNetflixStyleAndPosition(null, true);
+    });
+    window.addEventListener('resize', () => syncNetflixStyleAndPosition(null, true), { passive: true });
 
     pSizeInput.addEventListener('input', (e) => {
       settings.primaryFontSize = parseInt(e.target.value, 10);
@@ -630,7 +753,6 @@
         };
       }
 
-      // 기본 언어 자막이 아직 없고 보조 언어(예: 한국어)만 있을 때 임시 기준
       if (sCues.length > 0) {
         return {
           anchorLang: settings.secondaryLang,
@@ -650,13 +772,42 @@
       };
     }
 
-    // 기준 자막(anchorCue)에 실제로 속한 상대 언어 자막 중, 현재 시점(effTime)에 맞는 1개만 반환
-    function findMatchedCueAtTime(anchorCue, targetCues, effTime) {
+    // 기준 자막이 상대 자막보다 먼저 끝날 때, 진행 중인 상대 자막 끝까지 구간 연장
+    function getEffectiveEnd(anchorCue, nextAnchorCue, companionCues) {
+      let end = anchorCue.end;
+      const limit = nextAnchorCue ? nextAnchorCue.start - 0.05 : anchorCue.end + 2.5;
+
+      if (companionCues && companionCues.length > 0) {
+        for (const t of companionCues) {
+          if (t.end <= anchorCue.start) continue;
+          if (t.start >= anchorCue.end) break;
+          if (t.start >= anchorCue.start - 0.15 && t.end > end) {
+            end = Math.min(t.end, limit);
+          }
+        }
+      }
+      return Math.min(end, limit);
+    }
+
+    // 현재 시점(effTime)에 실제로 나와야 할 상대 언어 자막 1개를 최우선으로 반환
+    function findMatchedCueAtTime(anchorCue, targetCues, effTime, effectiveEnd) {
       if (!anchorCue || targetCues.length === 0) return null;
       const cStart = anchorCue.start;
-      const cEnd = anchorCue.end;
+      const cEnd = Math.max(anchorCue.end, effectiveEnd ?? anchorCue.end);
 
-      const belonging = [];
+      // 1. 현재 재생 시점(effTime)에 실제로 활성화된 자막 최우선
+      //    (직전 대사가 시작 부분에 0.25초 이하로 살짝 걸친 꼬리만 제외)
+      const live = targetCues.find(
+        (t) =>
+          effTime >= t.start &&
+          effTime < t.end &&
+          t.end > cStart + 0.25 &&
+          t.start < cEnd + 0.1
+      );
+      if (live) return live;
+
+      // 2. 자막 사이 짧은 공백이나 앞 여유 시간(leadPaddingSec)일 때 후보 탐색
+      const candidates = [];
       let bestFallback = null;
       let maxOverlap = 0;
 
@@ -670,26 +821,20 @@
           bestFallback = t;
         }
 
-        // 자막의 중심 시점이 기준 구간 안에 있거나, 길이의 50% 이상이 겹칠 때만 소속으로 인정
-        const mid = (t.start + t.end) / 2;
-        const tDur = Math.max(0.05, t.end - t.start);
-        if ((mid >= cStart && mid <= cEnd) || overlap / tDur >= 0.5) {
-          belonging.push(t);
+        const isPrevTail = t.start < cStart - 0.15 && t.end - cStart <= 0.25;
+        if (!isPrevTail) {
+          candidates.push(t);
         }
       }
 
-      if (belonging.length === 0) return bestFallback;
-      if (belonging.length === 1) return belonging[0];
+      if (candidates.length === 0) return bestFallback;
+      if (candidates.length === 1) return candidates[0];
 
-      // 2개 이상이면 다발로 합치지 않고 현재 재생 시점에 맞는 1개만 선택
-      const active = belonging.find((t) => effTime >= t.start && effTime < t.end);
-      if (active) return active;
-
-      // 자막 사이 짧은 공백 구간에서는 직전 또는 가장 가까운 1개 유지
-      for (let i = belonging.length - 1; i >= 0; i--) {
-        if (effTime >= belonging[i].start) return belonging[i];
+      // 현재 시점 이전에 시작된 가장 최근 자막 유지 (아직 시작 전이면 첫 번째 자막)
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        if (effTime >= candidates[i].start) return candidates[i];
       }
-      return belonging[0];
+      return candidates[0];
     }
 
     // ---------- 자막 표시 제어 ----------
@@ -718,6 +863,10 @@
       const mode = getCurrentSubMode();
       const info = getAnchorInfo();
       const effTime = currentTime - settings.subSyncOffsetSec;
+      const currentCue =
+        info.anchorCues.length > 0 && activeCueIndex !== -1 ? info.anchorCues[activeCueIndex] : null;
+
+      syncNetflixStyleAndPosition(currentCue);
 
       const showPrimary = mode === 'primary' || mode === 'dual';
       let showSecondary = mode === 'secondary' || mode === 'dual';
@@ -729,18 +878,21 @@
       let secondaryText = '';
 
       if (info.anchorCues.length > 0) {
-        const cue = activeCueIndex !== -1 ? info.anchorCues[activeCueIndex] : null;
-        if (cue) {
+        if (currentCue) {
+          const nextCue = info.anchorCues[activeCueIndex + 1];
+          const companionCues = info.anchorRole === 'primary' ? info.secondaryCues : info.primaryCues;
+          const effEnd = getEffectiveEnd(currentCue, nextCue, companionCues);
+
           if (info.anchorRole === 'primary') {
-            primaryText = cue.text;
+            primaryText = currentCue.text;
             if (showSecondary) {
-              const matched = findMatchedCueAtTime(cue, info.secondaryCues, effTime);
+              const matched = findMatchedCueAtTime(currentCue, info.secondaryCues, effTime, effEnd);
               if (matched) secondaryText = matched.text;
             }
           } else {
-            secondaryText = cue.text;
+            secondaryText = currentCue.text;
             if (showPrimary) {
-              const matched = findMatchedCueAtTime(cue, info.primaryCues, effTime);
+              const matched = findMatchedCueAtTime(currentCue, info.primaryCues, effTime, effEnd);
               if (matched) primaryText = matched.text;
             }
           }
@@ -752,6 +904,8 @@
       const renderKey = `${showPrimary ? primaryText : ''}|${showSecondary ? secondaryText : ''}`;
       if (renderKey === lastRenderKey) return;
       lastRenderKey = renderKey;
+
+      syncNetflixStyleAndPosition(currentCue, true);
 
       if (showPrimary && primaryText) {
         primarySubEl.textContent = primaryText;
@@ -1313,10 +1467,12 @@
       }
 
       if (settings.isEnabled && !video.paused && !isRewinding && !trackLoading) {
-        const { anchorCues } = getAnchorInfo();
+        const info = getAnchorInfo();
+        const anchorCues = info.anchorCues;
+        const companionCues = info.anchorRole === 'primary' ? info.secondaryCues : info.primaryCues;
         const now = video.currentTime;
 
-        // [A] 타임스탬프 기반 정밀 제어 (한국어/영어 개수 비교 후 선택된 기준 자막 사용)
+        // [A] 타임스탬프 기반 정밀 제어
         if (anchorCues.length > 0) {
           const effectiveTime = now - settings.subSyncOffsetSec;
 
@@ -1335,7 +1491,7 @@
                 activeCueIndex = -1;
               } else {
                 const nextCue = anchorCues[activeCueIndex + 1];
-                const endBoundary = nextCue ? Math.min(cue.end, nextCue.start - 0.05) : cue.end;
+                const endBoundary = getEffectiveEnd(cue, nextCue, companionCues);
 
                 if (effectiveTime >= endBoundary) {
                   phase = 'PASS_2';
@@ -1349,7 +1505,7 @@
               resetState();
             } else {
               const nextCue = anchorCues[activeCueIndex + 1];
-              const hideBoundary = nextCue ? Math.min(cue.end, nextCue.start - 0.06) : cue.end;
+              const hideBoundary = getEffectiveEnd(cue, nextCue, companionCues) - 0.01;
 
               if (effectiveTime >= hideBoundary) {
                 phase = 'PASS_1';

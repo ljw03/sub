@@ -23,18 +23,19 @@ body.ntp-hide-osd .passive-tooltip {
   pointer-events: none !important;
 }
 
-/* 커스텀 자막 컨테이너 (설정 메뉴의 CSS 변수로 실시간 조절) */
+/* 커스텀 자막 컨테이너 (넷플릭스 위치/글꼴 및 설정 메뉴 변수 반영) */
 #ntp-sub-wrapper {
   position: fixed;
+  top: var(--ntp-sub-top, auto);
   bottom: var(--ntp-sub-bottom, 9%);
-  left: 50%;
+  left: var(--ntp-sub-left, 50%);
   transform: translateX(-50%);
   z-index: 999990;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  max-width: 82vw;
+  max-width: var(--ntp-sub-max-width, 82vw);
   pointer-events: none;
 }
 
@@ -43,9 +44,9 @@ body.ntp-hide-osd .passive-tooltip {
   border-radius: 8px;
   background: rgba(0, 0, 0, var(--ntp-sub-bg-alpha, 0.72));
   color: #ffffff;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--ntp-font-family, "Netflix Sans", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif);
   font-size: var(--ntp-primary-size, 26px);
-  font-weight: 700;
+  font-weight: var(--ntp-font-weight, 700);
   line-height: 1.35;
   text-align: center;
   text-shadow: 0 2px 4px rgba(0, 0, 0, 0.9);
@@ -58,9 +59,9 @@ body.ntp-hide-osd .passive-tooltip {
   border-radius: 8px;
   background: rgba(0, 0, 0, var(--ntp-sub-bg-alpha, 0.72));
   color: #fde047;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--ntp-font-family, "Netflix Sans", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif);
   font-size: var(--ntp-secondary-size, 22px);
-  font-weight: 600;
+  font-weight: var(--ntp-font-weight, 600);
   line-height: 1.4;
   text-align: center;
   text-shadow: 0 2px 4px rgba(0, 0, 0, 0.9);
@@ -207,6 +208,23 @@ body.ntp-hide-osd .passive-tooltip {
   font-size: 12.5px;
   display: flex;
   justify-content: space-between;
+}
+
+.ntp-menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #d6d3d1;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.ntp-menu-row input[type="checkbox"] {
+  accent-color: #fbbf24;
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
 }
 
 .ntp-select {
